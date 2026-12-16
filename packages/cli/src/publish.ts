@@ -5,7 +5,9 @@ import { basename, extname, join } from "node:path";
 import { compareVersions, FLARE_OTA_VERSION, scopeAllows, type AssetRef, type GroupSummary, type Overview, type Platform, type PlatformUpdateInput, type Scope } from "@flare-ota/core";
 import type { Client } from "./api.ts";
 import { CODE_SIGNING_EKU, probeSignature } from "./doctor.ts";
+import { bsdiff } from "./diff.ts";
 import { expoConfig, exportBundles, gitCommit, runtimeVersion } from "./expo.ts";
+import { uploadPatches, type Diff, type PatchReport } from "./patches.ts";
 import { localHost, publicEnv } from "./public-env.ts";
 import { reach } from "./reach.ts";
 import { bytes, c, progressBar, short, silent, type Reporter } from "./ui.ts";
@@ -84,6 +86,8 @@ export interface PublishOptions {
   /** Publish to production even when an EXPO_PUBLIC_* value points at localhost or a private IP. */
   allowLocal?: boolean;
   reporter?: Reporter;
+  /** Upload patches from the bundles devices run (default true). */
+  patches?: boolean;
   /** Expo tooling, replaceable in tests. */
   tools?: Partial<ExpoTools>;
 }
@@ -93,6 +97,8 @@ export interface ExpoTools {
   exportBundles: typeof exportBundles;
   runtimeVersion: typeof runtimeVersion;
   gitCommit: typeof gitCommit;
+  /** Makes the patch between two bundles. */
+  diff: Diff;
 }
 
 export interface PublishResult {
@@ -102,6 +108,8 @@ export interface PublishResult {
   /** Devices seen on each platform's runtime in the last 30 days, when the token can read the overview. */
   devices: Partial<Record<Platform, number>>;
   uploaded: { files: number; bytes: number; reused: number };
+  /** Patches uploaded with this publish: devices on those bundles download `size` instead of `bundleSize`. */
+  patches: PatchReport[];
   /** What the reporter warned about, so --json callers see it too. */
   warnings: string[];
 }
@@ -125,7 +133,7 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
       reporter.warn(text);
     },
   };
-  const tools: ExpoTools = { expoConfig, exportBundles, runtimeVersion, gitCommit, ...options.tools };
+  const tools: ExpoTools = { expoConfig, exportBundles, runtimeVersion, gitCommit, diff: bsdiff, ...options.tools };
   const checks = options.checks !== false;
   const dir = options.projectDir;
 
@@ -274,6 +282,35 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
       (u) => (u.files === 0 ? `nothing new ${c.dim(`· ${u.reused} files already on the server`)}` : `${u.files} files, ${bytes(u.bytes)} ${c.dim(`· ${u.reused} already on the server`)}`),
     );
 
+    // Before the update goes live, so the first devices to see it already find their patch.
+    let patches: PatchReport[] = [];
+    if (options.patches !== false && compareVersions(me.version, "0.1.7") >= 0) {
+      const made = await r.step(
+        "Patches",
+        async (step) => {
+          const all = { patches: [] as PatchReport[], skipped: [] as string[] };
+          for (const platform of options.platforms) {
+            step.update(`${platform}: comparing with the bundles devices run`);
+            const update = updates[platform]!;
+            const bytes = await readFile(exported.files.get(update.launchAsset.hash)!.path);
+            const one = await uploadPatches(client, { branch: options.branch, platform, runtimeVersion: update.runtimeVersion, hash: update.launchAsset.hash, bytes }, tools.diff).catch((error: Error) => ({
+              patches: [],
+              skipped: [`${platform} patches skipped: ${error.message}`],
+            }));
+            all.patches.push(...one.patches);
+            all.skipped.push(...one.skipped);
+          }
+          return all;
+        },
+        ({ patches }) =>
+          patches.length === 0
+            ? c.dim("none: devices download the whole bundle")
+            : patches.map((p) => `${p.platform} ${bytes(p.size)} ${c.dim(`instead of ${bytes(p.bundleSize)} · ${p.devices} ${p.devices === 1 ? "device" : "devices"}`)}`).join(c.dim(" · ")),
+      );
+      patches = made.patches;
+      for (const reason of made.skipped) r.warn(reason);
+    }
+
     const group = await r.step(
       "Publish",
       async () =>
@@ -288,7 +325,7 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
         }),
       (group) => `group ${short(group.id)} ${c.dim(`on ${group.branch}`)}`,
     );
-    return { group, dashboardUrl: me.dashboardUrl ? `${me.dashboardUrl}/groups/${group.id}` : null, devices, uploaded, warnings };
+    return { group, dashboardUrl: me.dashboardUrl ? `${me.dashboardUrl}/groups/${group.id}` : null, devices, uploaded, patches, warnings };
   } finally {
     await rm(outputDir, { recursive: true, force: true });
   }

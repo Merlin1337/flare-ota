@@ -101,6 +101,9 @@ npx flare-ota preview <groupId> --ttl 60                      # QR for one devic
 IPs on production. Do not reach for `--allow-local`: set the production values in the shell or pass
 `--profile <eas build profile>` to reuse that profile's `env` block.
 
+`publish` also uploads patches so devices download only the difference (`patches` in `--json`: `size`
+instead of `bundleSize`). `none` is normal for a first publish on a runtime; it never blocks a publish.
+
 A native change (new native module, permissions, `app.json` fields, even an Android-only one for
 iOS) changes the fingerprint: an OTA cannot deliver it. `doctor` (`ios reach` / `android reach`) and
 `publish` (`warnings`, also in `--json`) say when no device runs the current runtime: the publish

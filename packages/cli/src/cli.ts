@@ -25,7 +25,7 @@ App setup
   doctor                                                          Check app config, server, token and signing
 
 Releases
-  publish --branch <b> --message <m> [--platform ios|android] [--rollout <1-100>] [--profile <eas profile>] [--skip-checks] [--allow-local]
+  publish --branch <b> --message <m> [--platform ios|android] [--rollout <1-100>] [--profile <eas profile>] [--skip-checks] [--allow-local] [--no-patches]
   groups [--branch <b>] [--limit n]                               List published update groups
   rollout <groupId> <percent>                                     Raise a rollout (it only goes up)
   pause <groupId> | resume <groupId>                              Stop / resume offering a group
@@ -67,6 +67,7 @@ const { values: flags, positionals } = parseArgs({
     force: { type: "boolean" },
     "skip-checks": { type: "boolean" },
     "allow-local": { type: "boolean" },
+    "no-patches": { type: "boolean" },
     profile: { type: "string" },
     stage: { type: "string" },
     app: { type: "string" },
@@ -187,6 +188,7 @@ async function main() {
         checks: !flags["skip-checks"],
         ...(flags.profile ? { profile: flags.profile } : {}),
         allowLocal: Boolean(flags["allow-local"]),
+        patches: !flags["no-patches"],
         ...(json ? {} : { reporter: ui }),
       });
       out(result, () => published(result, (performance.now() - started) / 1000));

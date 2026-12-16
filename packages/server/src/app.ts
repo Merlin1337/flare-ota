@@ -1,4 +1,4 @@
-import { ASSET_HASH, FLARE_OTA_VERSION, NAME, fromBase64url, hex, isPlatform, verifyPreview, type Scope } from "@flare-ota/core";
+import { ASSET_HASH, FLARE_OTA_VERSION, NAME, RUNTIME_VERSION, fromBase64url, hex, isPlatform, verifyPreview, type Scope } from "@flare-ota/core";
 import { Hono, type Context } from "hono";
 import { accessIdentity, allows, bearerPrincipal, type Principal } from "./auth.ts";
 import { dashboard } from "./dashboard.ts";
@@ -6,6 +6,7 @@ import { errorResponse } from "./errors.ts";
 import { appVersionFrom, recordCheck } from "./devices.ts";
 import type { Ctx, Env } from "./env.ts";
 import { handleMcp } from "./mcp.ts";
+import { MAX_PATCH_BYTES, patchResponse } from "./patches.ts";
 import { decide, parseManifestRequest, protocolResponse, type Decision } from "./protocol.ts";
 import { Invalid, Services, parsePublishInput } from "./services.ts";
 import { signerFromPem } from "./signing.ts";
@@ -128,6 +129,13 @@ export function createApp() {
   app.get("/assets/:hash", async (c) => {
     const hash = c.req.param("hash");
     if (!ASSET_HASH.test(hash)) return c.text("Not found", 404);
+    // A device that already has an older bundle can get the difference instead of the whole file.
+    const patch = await patchResponse(c.env, c.get("store"), hash, c.req.raw.headers).catch((error) => (console.error("patch", error), null));
+    if (patch) {
+      c.env.EVENTS?.writeDataPoint({ indexes: ["patch"], blobs: ["patch", hash, patch.baseHash], doubles: [1, patch.size] });
+      executionCtx(c)?.waitUntil(c.get("store").countPatchServed(patch.baseHash, hash).catch((error) => console.error("countPatchServed", error)));
+      return patch.response;
+    }
     const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
     const cacheKey = new Request(new URL(`/assets/${hash}`, c.req.url).toString());
     const cached = await cache?.match(cacheKey);
@@ -195,6 +203,28 @@ export function createApp() {
     }
     await c.get("store").recordAsset(hash, contentType, length);
     return c.json({ ok: true });
+  });
+
+  // Bundles worth sending as a patch to `target`, for the CLI to diff against before it publishes.
+  api.get("/patches/bases", async (c) => {
+    requireScope(c, "publish");
+    const { branch = "", platform, runtimeVersion = "", target = "" } = c.req.query();
+    if (!NAME.test(branch)) throw new Invalid("Invalid branch name.");
+    if (!isPlatform(platform)) throw new Invalid("platform must be ios or android.");
+    if (!RUNTIME_VERSION.test(runtimeVersion)) throw new Invalid("Invalid runtimeVersion.");
+    if (!ASSET_HASH.test(target)) throw new Invalid("Invalid target hash.");
+    return c.json({ bases: await c.get("store").patchBases(branch, platform, runtimeVersion, target) });
+  });
+
+  api.put("/patches/:base/:target", async (c) => {
+    const principal = requireScope(c, "publish");
+    const { base, target } = c.req.param();
+    if (!ASSET_HASH.test(base) || !ASSET_HASH.test(target)) throw new Invalid("Invalid asset hash.");
+    const length = Number(c.req.header("content-length") ?? "NaN");
+    if (!Number.isInteger(length) || length <= 0 || length > MAX_PATCH_BYTES) throw new Invalid(`content-length is required and at most ${MAX_PATCH_BYTES} bytes.`);
+    const body = new Uint8Array(await c.req.arrayBuffer());
+    if (body.length > MAX_PATCH_BYTES) throw new Invalid("Patch too large.");
+    return c.json(await c.get("services").addPatch(base, target, body, principal.actor), 201);
   });
 
   api.post("/groups", async (c) => {

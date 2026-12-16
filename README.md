@@ -179,7 +179,7 @@ signed publish → update, rollback to the previous bundle, rollback to the embe
 preview link pinning one device to a paused 1% canary. Not yet exercised on a device: Android and
 `exitPreview()`. Cloudflare's `cf` CLI and its `cloudflare.config.ts` format are in open beta.
 
-Planned: delta patches (bsdiff), OAuth for the remote MCP server.
+Planned: patches from the bundle built into the app (first update after an install), OAuth for the remote MCP server.
 
 ## Credits
 

@@ -1,6 +1,6 @@
 {
   "name": "flare-ota",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Self-hosted OTA updates for Expo on Cloudflare: publish, roll out, roll back, preview and MCP from the CLI.",
   "license": "MIT",
   "type": "module",
@@ -13,11 +13,24 @@
       "default": "./dist/expo.js"
     }
   },
-  "files": ["dist", "README.md"],
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "engines": {
     "node": ">=22.18.0"
   },
-  "keywords": ["expo", "ota", "expo-updates", "cloudflare", "workers", "codepush", "eas-update", "self-hosted", "mcp"],
+  "keywords": [
+    "expo",
+    "ota",
+    "expo-updates",
+    "cloudflare",
+    "workers",
+    "codepush",
+    "eas-update",
+    "self-hosted",
+    "mcp"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Merlin1337/flare-ota.git",
@@ -32,10 +45,13 @@
     "expo-updates": ">=0.27.0"
   },
   "peerDependenciesMeta": {
-    "expo-updates": { "optional": true }
+    "expo-updates": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@flare-ota/core": "workspace:*",
+    "bsdiff-wasm": "0.1.4",
     "esbuild": "0.28.2",
     "qrcode-generator": "2.0.4"
   }

@@ -27,6 +27,9 @@ importers:
       '@flare-ota/core':
         specifier: workspace:*
         version: link:../core
+      bsdiff-wasm:
+        specifier: 0.1.4
+        version: 0.1.4
       esbuild:
         specifier: 0.28.2
         version: 0.28.2
@@ -1589,6 +1592,9 @@ packages:
     resolution: {integrity: sha512-khTmKu5NGYTotqcYo8Bew2k4RAE9PuXRSFRXG2lQBrCEQHyeQ/vX6gKMxfokwywBsLiXZMnHsmWMG1pnO8J7uQ==}
     engines: {node: ^6 || ^7 || ^8 || ^9 || ^10 || ^11 || ^12 || >=13.7}
     hasBin: true
+
+  bsdiff-wasm@0.1.4:
+    resolution: {integrity: sha512-IdD9jw9NLVrerD96nUThyoj+0HyfCbrIJPdCf6iTB7yIdc86jZugpatw20qeMyepY7UDdN5p64bhti1ruHBmSg==}
 
   bser@2.1.2:
     resolution: {integrity: sha512-V2o8YS2EhrKMO9AumnkK0ynynfFlsajpYupwq7S46H5mhcanwxDkNTw3K67wPIcKTH1ffkA4vhMOtAc7gRmPZw==}
@@ -4688,6 +4694,8 @@ snapshots:
       electron-to-chromium: 1.5.467
       node-releases: 2.0.60
       update-browserslist-db: 1.3.4(browserslist@4.29.5)
+
+  bsdiff-wasm@0.1.4: {}
 
   bser@2.1.2:
     dependencies:

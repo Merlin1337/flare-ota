@@ -123,6 +123,18 @@ npx flare-ota publish --branch production --message "First OTA"
 Open the app, close it, open it again: expo-updates downloads on launch and applies on the next
 start. The dashboard shows the device moving to the new update.
 
+### Devices download the difference
+
+`publish` also uploads a patch from each bundle your devices run now (up to three per platform, and
+the branch's latest). A device that runs one of them downloads the patch instead of the whole
+bundle, often a small fraction of it. There is nothing to set up: `expo-updates` supports it from
+SDK 55, on by default from SDK 56 (on SDK 55, set `updates.enableBsdiffPatchSupport` to `true` and
+ship a build).
+
+The device checks the rebuilt bundle against the signed manifest, and downloads the whole bundle
+if there is no patch or if it does not match. The first update after an install is a whole bundle.
+`--no-patches` turns this off for one publish.
+
 ## 4. Roll out, roll back
 
 ```sh

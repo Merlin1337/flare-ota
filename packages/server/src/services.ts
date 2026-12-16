@@ -1,6 +1,7 @@
 // Operations shared by the REST API, the MCP server and the dashboard. Every mutation is
 // written to the audit log with the authenticated actor.
 
+import { patchKey, patchedSize } from "./patches.ts";
 import {
   ASSET_HASH, NAME, PREVIEW_MAX_TTL_MINUTES, RUNTIME_VERSION, SCOPES, isPlatform, previewDeepLink, randomToken, signPreview,
   type AssetRef, type GroupSummary, type Platform, type PlatformUpdateInput, type PublishInput, type Scope,
@@ -199,11 +200,31 @@ export class Services {
     await this.store.audit(actor, "revoke-token", id);
   }
 
+  /**
+   * Stores a bsdiff patch between two uploaded bundles. Only its shape is checked here: devices
+   * verify the patched bundle against the signed manifest, and fall back to the whole bundle.
+   */
+  async addPatch(baseHash: string, targetHash: string, patch: Uint8Array<ArrayBuffer>, actor: string): Promise<{ size: number; saved: number }> {
+    if (baseHash === targetHash) throw new Invalid("A patch needs two different bundles.");
+    const sizes = await this.store.assetSizes([baseHash, targetHash]);
+    const targetSize = sizes.get(targetHash);
+    if (!sizes.has(baseHash) || targetSize === undefined) throw new Invalid("Both bundles must be uploaded before their patch.");
+    if (patchedSize(patch) !== targetSize) throw new Invalid("Not a bsdiff patch that produces this bundle.");
+    if (patch.length >= targetSize) throw new Invalid("The patch is not smaller than the bundle: nothing to gain.");
+    await this.env.BUCKET.put(patchKey(baseHash, targetHash), patch, { httpMetadata: { contentType: "application/octet-stream" } });
+    await this.store.recordPatch(baseHash, targetHash, patch.length);
+    await this.store.audit(actor, "add-patch", targetHash, { baseHash, size: patch.length, bundleSize: targetSize });
+    return { size: patch.length, saved: targetSize - patch.length };
+  }
+
   async collectGarbage(actor: string) {
     const result = await this.store.collectGarbage();
     const forgotten = result.hashes.length ? await this.store.forgetAssets(result.hashes) : [];
     if (forgotten.length) await this.env.BUCKET.delete(forgotten.map((hash) => `assets/${hash}`));
-    const summary = { assets: forgotten.length, prunedUpdates: result.prunedUpdates, staleGroups: result.staleGroups, devices: result.devices };
+    // A patch is useless without both of its bundles.
+    const patches = forgotten.length ? await this.store.forgetPatches(forgotten) : [];
+    if (patches.length) await this.env.BUCKET.delete(patches.map((patch) => patchKey(patch.baseHash, patch.targetHash)));
+    const summary = { assets: forgotten.length, patches: patches.length, prunedUpdates: result.prunedUpdates, staleGroups: result.staleGroups, devices: result.devices };
     if (summary.assets || summary.prunedUpdates || summary.staleGroups || summary.devices) await this.store.audit(actor, "gc", null, summary);
     return summary;
   }

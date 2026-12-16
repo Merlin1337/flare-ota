@@ -30,5 +30,8 @@ export declare function exitPreview(): Promise<void>;
 export declare function reportAppVersion(version: string | null | undefined): Promise<void>;
 `,
 );
+// bsdiff-wasm looks for its binaries next to the file that runs it.
+for (const tool of ["bsdiff", "bspatch"]) await copyFile(`node_modules/bsdiff-wasm/dist/${tool}.wasm`, `dist/${tool}.wasm`);
+await copyFile("THIRD_PARTY_LICENSES", "dist/THIRD_PARTY_LICENSES");
 await copyFile("../../LICENSE", "dist/LICENSE").catch(() => {});
 console.log("built dist/cli.js and dist/expo.js");

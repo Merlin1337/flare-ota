@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { harness, manifestHeaders, parseMultipart, verifySignature, type Harness } from "../../server/test/support.ts";
 import { Client } from "../src/api.ts";
 import { appScheme, connectApp, isExpoApp } from "../src/connect.ts";
+import { applyPatch } from "../src/diff.ts";
 import { signedPart } from "../src/doctor.ts";
 import { init } from "../src/init.ts";
 import { mcpHandler } from "../src/mcp.ts";
@@ -82,7 +83,7 @@ describe("publish end to end", () => {
     expect(uploaded).toEqual({ files: 2, bytes: "console.log('v1')".length + "png-bytes".length, reused: 0 });
     expect(devices).toEqual({ ios: 0 });
     expect(dashboardUrl).toBe(`https://admin.test/groups/${group.id}`);
-    expect(steps.lines.map((l) => l.split(":")[0])).toEqual(["✓ App config", "✓ Server", "✓ Environment", "✓ Code signing", "! The app has no codeSigningCertificate", "✓ Export", "✓ Runtime", "✓ Upload", "✓ Publish"]);
+    expect(steps.lines.map((l) => l.split(":")[0])).toEqual(["✓ App config", "✓ Server", "✓ Environment", "✓ Code signing", "! The app has no codeSigningCertificate", "✓ Export", "✓ Runtime", "✓ Upload", "✓ Patches", "✓ Publish"]);
     expect(steps.lines[0]).toContain("demo 1.2.0");
     // Same content again: nothing to upload, and a branch no channel serves is called out.
     const again = recorder();
@@ -336,6 +337,53 @@ describe("stdio MCP", () => {
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toMatch(/No ios device runs runtime/);
     expect(JSON.parse(result.content[0].text.split("\n\n").at(-1)).warnings.some((w: string) => w.includes("new store build"))).toBe(true);
+  });
+});
+
+describe("patches on publish", () => {
+  const bundle = (name: string) => `// ${name}\n${Array.from({ length: 400 }, (_, i) => `f${(i * 7919) % 1009}(${i * i});`).join("")}`;
+
+  it("uploads the patch from the bundle devices run, and devices get it", async () => {
+    const client = new Client({ server: base, token: await h.token("publish", "patches") });
+    const release = async (name: string, extra: Record<string, unknown> = {}) => {
+      const tools = {
+        expoConfig: async () => ({ name: "Demo", updates: { url: `${base}/manifest` } }),
+        exportBundles: async (_dir: string, _platforms: string[], outputDir: string) => fakeExport(outputDir, bundle(name)),
+        runtimeVersion: async () => "rt-patches",
+        gitCommit: async () => null,
+        ...extra,
+      };
+      return publishUpdate(client, { projectDir: ".", branch: "production", message: name, platforms: ["ios"], rolloutPercent: 100, checks: false, tools });
+    };
+    const first = await release("one");
+    expect(first.patches).toEqual([]);
+    const second = await release("two");
+    expect(second.patches).toMatchObject([{ platform: "ios", devices: 0, bundleSize: bundle("two").length }]);
+    expect(second.patches[0]!.size).toBeLessThan(bundle("two").length / 5);
+
+    const headers = { ...manifestHeaders({ "expo-runtime-version": "rt-patches" }), "expo-current-update-id": first.group.updates[0]!.id };
+    const manifest = JSON.parse((await parseMultipart(await h.fetch("/manifest", { headers }))).manifest!.body) as { launchAsset: { url: string } };
+    const path = new URL(manifest.launchAsset.url).pathname;
+    const patched = await h.fetch(path, { headers: { "a-im": "bsdiff", "expo-current-update-id": first.group.updates[0]!.id } });
+    expect(patched.status).toBe(226);
+    const rebuilt = await applyPatch(Buffer.from(bundle("one")), new Uint8Array(await patched.arrayBuffer()));
+    expect(Buffer.from(rebuilt).toString()).toBe(bundle("two"));
+    expect(await (await h.fetch(path)).text()).toBe(bundle("two"));
+
+    // A patch that saves almost nothing is not uploaded, and a failing diff never blocks a publish.
+    const big = await release("three", { diff: async (_b: Uint8Array, next: Uint8Array) => next });
+    expect(big.patches).toEqual([]);
+    const failing = await release("four", { diff: async () => Promise.reject(new Error("boom")) });
+    expect(failing.patches).toEqual([]);
+    expect(failing.warnings.join(" ")).toMatch(/patch skipped: boom/);
+    expect(failing.group.id).toBeTruthy();
+    expect((await release("five")).patches).toHaveLength(1);
+  });
+
+  it("reports a broken patch instead of ending the process", async () => {
+    const before = process.exitCode;
+    await expect(applyPatch(Buffer.from("base"), Buffer.from("not a patch, just text longer than 32 bytes"))).rejects.toThrow();
+    expect(process.exitCode).toBe(before);
   });
 });
 

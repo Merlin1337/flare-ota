@@ -59,7 +59,7 @@ from `.env.production` as variables:
 
 ```yaml
 - uses: actions/checkout@v4
-  with: { repository: Merlin1337/flare-ota, ref: v0.1.6 }   # the version you run
+  with: { repository: Merlin1337/flare-ota, ref: v0.1.7 }   # the version you run
 - uses: pnpm/action-setup@v4
 - uses: actions/setup-node@v4
   with: { node-version: 24 }

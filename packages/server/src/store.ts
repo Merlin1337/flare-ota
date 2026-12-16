@@ -88,6 +88,13 @@ export interface RollbackTarget {
 
 const SELECT_UPDATE = `SELECT u.*, g.branch_name FROM updates u JOIN update_groups g ON g.id = u.group_id`;
 
+export interface PatchBase {
+  hash: string;
+  size: number;
+  /** Devices of the branch's channels running this bundle, seen in the last 30 days. */
+  devices: number;
+}
+
 export class Store {
   private readonly db: D1Database;
   constructor(db: D1Database) {
@@ -160,6 +167,77 @@ export class Store {
 
   async existingAssets(hashes: string[]): Promise<Set<string>> {
     return this.inChunks(hashes, (marks, chunk) => this.db.prepare(`SELECT hash FROM assets WHERE hash IN (${marks})`).bind(...chunk));
+  }
+
+  // ---- patches ----
+
+  /** The patch from the bundle `updateId` runs to `targetHash`, if one was uploaded. */
+  async patchFor(updateId: string, targetHash: string): Promise<{ baseHash: string; size: number } | null> {
+    return this.db
+      .prepare(
+        `SELECT p.base_hash AS baseHash, p.size FROM updates u
+         JOIN patches p ON p.base_hash = json_extract(u.launch_asset, '$.hash') AND p.target_hash = ?2
+         WHERE u.id = ?1`,
+      )
+      .bind(updateId, targetHash)
+      .first<{ baseHash: string; size: number }>();
+  }
+
+  async recordPatch(baseHash: string, targetHash: string, size: number): Promise<void> {
+    await this.db
+      .prepare("INSERT INTO patches (base_hash, target_hash, size, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(base_hash, target_hash) DO UPDATE SET size = excluded.size")
+      .bind(baseHash, targetHash, size, now())
+      .run();
+  }
+
+  async countPatchServed(baseHash: string, targetHash: string): Promise<void> {
+    await this.db.prepare("UPDATE patches SET served = served + 1 WHERE base_hash = ? AND target_hash = ?").bind(baseHash, targetHash).run();
+  }
+
+  async assetSizes(hashes: string[]): Promise<Map<string, number>> {
+    const marks = hashes.map(() => "?").join(", ");
+    const { results } = await this.db.prepare(`SELECT hash, size FROM assets WHERE hash IN (${marks})`).bind(...hashes).all<{ hash: string; size: number }>();
+    return new Map(results.map((row) => [row.hash, row.size]));
+  }
+
+  /**
+   * Bundles a new update on `branch` is worth patching from: what its devices run now (most
+   * devices first), then the branch's newest bundle, which devices not seen yet will run.
+   * Leaves out `targetHash` itself and bases that already have a patch to it.
+   */
+  async patchBases(branch: string, platform: Platform, runtimeVersion: string, targetHash: string, limit = 3): Promise<PatchBase[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT json_extract(u.launch_asset, '$.hash') AS hash, a.size AS size, MAX(g.branch_name = ?1) AS onBranch, MAX(u.created_at) AS newest,
+           SUM((SELECT COUNT(*) FROM devices d JOIN channels c ON c.name = d.channel AND c.branch_name = ?1
+                WHERE d.current_update_id = u.id AND d.last_seen_at >= ?4)) AS devices
+         FROM updates u JOIN update_groups g ON g.id = u.group_id JOIN assets a ON a.hash = json_extract(u.launch_asset, '$.hash')
+         WHERE u.platform = ?2 AND u.runtime_version = ?3 AND u.launch_asset IS NOT NULL AND u.pruned_at IS NULL AND g.published_at IS NOT NULL
+         GROUP BY hash ORDER BY newest DESC LIMIT 200`,
+      )
+      .bind(branch, platform, runtimeVersion, ago(30 * DAY))
+      .all<{ hash: string; size: number; onBranch: number; newest: string; devices: number }>();
+    const done = await this.db.prepare("SELECT base_hash FROM patches WHERE target_hash = ?").bind(targetHash).all<{ base_hash: string }>();
+    const skip = new Set([targetHash, ...done.results.map((row) => row.base_hash)]);
+    const latest = results.find((row) => row.onBranch)?.hash;
+    return results
+      .filter((row) => row.devices > 0 || row.hash === latest)
+      .sort((a, b) => b.devices - a.devices || Number(b.hash === latest) - Number(a.hash === latest))
+      .filter((row) => !skip.has(row.hash))
+      .slice(0, limit)
+      .map(({ hash, size, devices }) => ({ hash, size, devices }));
+  }
+
+  /** Removes the patches from or to these bundles and returns them, so their files can go. */
+  async forgetPatches(hashes: string[]): Promise<{ baseHash: string; targetHash: string }[]> {
+    const statements: D1PreparedStatement[] = [];
+    for (let i = 0; i < hashes.length; i += 45) {
+      const chunk = hashes.slice(i, i + 45);
+      const marks = chunk.map(() => "?").join(", ");
+      statements.push(this.db.prepare(`DELETE FROM patches WHERE base_hash IN (${marks}) OR target_hash IN (${marks}) RETURNING base_hash AS baseHash, target_hash AS targetHash`).bind(...chunk, ...chunk));
+    }
+    if (statements.length === 0) return [];
+    return (await this.db.batch(statements)).flatMap((result) => result.results as { baseHash: string; targetHash: string }[]);
   }
 
   /**

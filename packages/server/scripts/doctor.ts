@@ -30,7 +30,8 @@ const api = await fetch(`https://${host}/api/v1/overview`).catch((e: Error) => e
 check("API requires a token", api instanceof Response && (api.status === 401 || api.status === 403), api instanceof Response ? `HTTP ${api.status} without a token` : api.message);
 
 const junk = await fetch(`https://${host}/wp-login.php`).catch((e: Error) => e);
-check("WAF path allowlist", junk instanceof Response && junk.status === 403, junk instanceof Response ? `unknown path → HTTP ${junk.status}${junk.status === 404 ? " (run the waf script to block at the edge)" : ""}` : junk.message);
+if (env("FLARE_OTA_WAF") === "off") console.log("✓ WAF path allowlist: skipped (no WAF rules)");
+else check("WAF path allowlist", junk instanceof Response && junk.status === 403, junk instanceof Response ? `unknown path → HTTP ${junk.status}${junk.status === 404 ? " (run the waf script to block at the edge)" : ""}` : junk.message);
 
 if (dashboard) {
   const page = await fetch(`https://${dashboard}/`, { redirect: "manual" }).catch((e: Error) => e);

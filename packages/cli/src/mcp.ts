@@ -3,9 +3,9 @@
 // `publish_update`, which needs the app's files on this machine.
 
 import { createInterface } from "node:readline";
-import { LOCAL_TOOLS, isPlatform, type Platform } from "@flare-ota/core";
+import { LOCAL_TOOLS, isPlatform, scopeAllows, type Platform, type Scope } from "@flare-ota/core";
 import type { Client } from "./api.ts";
-import { publishUpdate } from "./publish.ts";
+import { publishUpdate, type PublishOptions } from "./publish.ts";
 import { recorder } from "./ui.ts";
 
 interface RpcMessage {
@@ -15,19 +15,78 @@ interface RpcMessage {
   params?: Record<string, any>;
 }
 
-export async function serveMcp(client: Client): Promise<void> {
-  const send = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
-  const remote = async (message: RpcMessage) => {
+const isObject = (value: unknown): value is Record<string, any> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Answers one message, or returns null for notifications. `tools` replaces the Expo tooling in tests. */
+export function mcpHandler(client: Client, tools?: PublishOptions["tools"]) {
+  const remote = async (message: RpcMessage): Promise<Record<string, any> | null> => {
     const response = await fetch(`${client.options.server}/mcp`, {
       method: "POST",
       headers: { authorization: `Bearer ${client.options.token ?? ""}`, "content-type": "application/json" },
       body: JSON.stringify(message),
     });
     if (response.status === 202) return null;
-    if (!response.ok) return { jsonrpc: "2.0", id: message.id ?? null, error: { code: -32000, message: `flare-ota server: HTTP ${response.status}` } };
-    return response.json();
+    if (!response.ok) {
+      const hint = response.status === 401 ? " (FLARE_OTA_TOKEN is missing, wrong or revoked)" : "";
+      return { jsonrpc: "2.0", id: message.id ?? null, error: { code: -32000, message: `flare-ota server: HTTP ${response.status}${hint}` } };
+    }
+    return (await response.json()) as Record<string, any>;
   };
 
+  const publish = async (args: Record<string, unknown>) => {
+    const steps = recorder();
+    try {
+      for (const key of ["projectDir", "branch", "message"]) {
+        if (typeof args[key] !== "string" || args[key] === "") throw new Error(`${key} is required.`);
+      }
+      if (args.platform !== undefined && !isPlatform(args.platform)) throw new Error("platform must be ios or android.");
+      const platforms: Platform[] = isPlatform(args.platform) ? [args.platform] : ["ios", "android"];
+      const rolloutPercent = args.rolloutPercent ?? 100;
+      if (typeof rolloutPercent !== "number" || !Number.isInteger(rolloutPercent) || rolloutPercent < 1 || rolloutPercent > 100) throw new Error("rolloutPercent must be an integer from 1 to 100.");
+      const { group, dashboardUrl, devices, warnings } = await publishUpdate(client, {
+        projectDir: String(args.projectDir),
+        branch: String(args.branch),
+        message: String(args.message),
+        platforms,
+        rolloutPercent,
+        ...(typeof args.profile === "string" && args.profile ? { profile: args.profile } : {}),
+        ...(tools ? { tools } : {}),
+        reporter: steps,
+      });
+      const text = `${steps.lines.join("\n")}\n\n${JSON.stringify({ ...group, dashboardUrl, devices, warnings }, null, 2)}`;
+      return { content: [{ type: "text", text }] };
+    } catch (error) {
+      // A failed step already carries the error; anything else (bad arguments) gets it appended.
+      const text = steps.lines.at(-1)?.startsWith("✗") ? steps.lines.join("\n") : [...steps.lines, (error as Error).message].join("\n");
+      return { content: [{ type: "text", text }], isError: true };
+    }
+  };
+
+  return async (message: RpcMessage): Promise<Record<string, any> | null> => {
+    if (message.method === "tools/list") {
+      const response = await remote(message);
+      // A refused token must look like an error, not like a server with a single tool.
+      if (!response?.result) return response;
+      const { scope } = await client.get<{ scope: Scope }>("/api/v1/whoami");
+      const local = LOCAL_TOOLS.filter((tool) => scopeAllows(scope, tool.scope)).map(({ name, description, inputSchema }) => ({
+        name,
+        description,
+        inputSchema,
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      }));
+      return { ...response, result: { ...response.result, tools: [...response.result.tools, ...local] } };
+    }
+    if (message.method === "tools/call" && message.params?.name === "publish_update") {
+      const args = message.params.arguments;
+      return { jsonrpc: "2.0", id: message.id ?? null, result: await publish(isObject(args) ? args : {}) };
+    }
+    return remote(message);
+  };
+}
+
+export async function serveMcp(client: Client): Promise<void> {
+  const send = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
+  const handle = mcpHandler(client);
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     if (!line.trim()) continue;
@@ -39,35 +98,8 @@ export async function serveMcp(client: Client): Promise<void> {
       continue;
     }
     try {
-      if (message.method === "tools/list") {
-        const result = (await remote(message)) as { result?: { tools: unknown[] } } | null;
-        const tools = [...(result?.result?.tools ?? []), ...LOCAL_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }))];
-        send({ jsonrpc: "2.0", id: message.id, result: { tools } });
-      } else if (message.method === "tools/call" && message.params?.name === "publish_update") {
-        const args = message.params.arguments ?? {};
-        const platform = args.platform;
-        const platforms: Platform[] = platform && isPlatform(platform) ? [platform] : ["ios", "android"];
-        const steps = recorder();
-        try {
-          const { group, dashboardUrl } = await publishUpdate(client, {
-            projectDir: String(args.projectDir),
-            branch: String(args.branch),
-            message: String(args.message),
-            platforms,
-            rolloutPercent: Number(args.rolloutPercent ?? 100),
-            reporter: steps,
-          });
-          const text = `${steps.lines.join("\n")}\n\n${JSON.stringify({ ...group, dashboardUrl }, null, 2)}`;
-          send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text }] } });
-        } catch (error) {
-          // A failed step already carries the error; anything else (bad arguments) gets it appended.
-          const text = steps.lines.at(-1)?.startsWith("✗") ? steps.lines.join("\n") : [...steps.lines, (error as Error).message].join("\n");
-          send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text }], isError: true } });
-        }
-      } else {
-        const result = await remote(message);
-        if (result !== null && message.id !== undefined) send(result);
-      }
+      const result = await handle(message);
+      if (result !== null && message.id !== undefined) send(result);
     } catch (error) {
       if (message.id !== undefined) send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: (error as Error).message } });
     }

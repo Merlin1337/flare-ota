@@ -7,6 +7,7 @@ import type { Client } from "./api.ts";
 import { CODE_SIGNING_EKU, probeSignature } from "./doctor.ts";
 import { expoConfig, exportBundles, gitCommit, runtimeVersion } from "./expo.ts";
 import { localHost, publicEnv } from "./public-env.ts";
+import { reach } from "./reach.ts";
 import { bytes, c, progressBar, short, silent, type Reporter } from "./ui.ts";
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -101,6 +102,8 @@ export interface PublishResult {
   /** Devices seen on each platform's runtime in the last 30 days, when the token can read the overview. */
   devices: Partial<Record<Platform, number>>;
   uploaded: { files: number; bytes: number; reused: number };
+  /** What the reporter warned about, so --json callers see it too. */
+  warnings: string[];
 }
 
 interface Whoami {
@@ -112,7 +115,16 @@ interface Whoami {
 }
 
 export async function publishUpdate(client: Client, options: PublishOptions): Promise<PublishResult> {
-  const r = options.reporter ?? silent;
+  const reporter = options.reporter ?? silent;
+  const warnings: string[] = [];
+  const r: Reporter = {
+    step: (title, run, done) => reporter.step(title, run, done),
+    line: (text) => reporter.line(text),
+    warn(text) {
+      warnings.push(text);
+      reporter.warn(text);
+    },
+  };
   const tools: ExpoTools = { expoConfig, exportBundles, runtimeVersion, gitCommit, ...options.tools };
   const checks = options.checks !== false;
   const dir = options.projectDir;
@@ -216,7 +228,7 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
       },
     );
 
-    const { updates, devices } = await r.step(
+    const { updates, devices, unreached } = await r.step(
       "Runtime",
       async () => {
         const [versions, overview] = await Promise.all([
@@ -225,16 +237,20 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
         ]);
         const updates: Partial<Record<Platform, PlatformUpdateInput>> = {};
         const devices: Partial<Record<Platform, number>> = {};
+        const unreached: string[] = [];
         options.platforms.forEach((platform, i) => {
           updates[platform] = { runtimeVersion: versions[i]!, ...exported.perPlatform[platform]! };
           if (overview) {
-            devices[platform] = overview.runtimes.filter((rt) => rt.platform === platform && rt.runtimeVersion === versions[i]).reduce((n, rt) => n + rt.devices, 0);
+            const { devices: count, warning } = reach(overview, platform, versions[i]!);
+            devices[platform] = count;
+            if (warning) unreached.push(warning);
           }
         });
-        return { updates, devices };
+        return { updates, devices, unreached };
       },
       ({ updates }) => options.platforms.map((p) => `${p} ${c.dim(short(updates[p]!.runtimeVersion))}`).join(c.dim(" · ")),
     );
+    for (const warning of unreached) r.warn(warning);
 
     const uploaded = await r.step(
       "Upload",
@@ -272,7 +288,7 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
         }),
       (group) => `group ${short(group.id)} ${c.dim(`on ${group.branch}`)}`,
     );
-    return { group, dashboardUrl: me.dashboardUrl ? `${me.dashboardUrl}/groups/${group.id}` : null, devices, uploaded };
+    return { group, dashboardUrl: me.dashboardUrl ? `${me.dashboardUrl}/groups/${group.id}` : null, devices, uploaded, warnings };
   } finally {
     await rm(outputDir, { recursive: true, force: true });
   }

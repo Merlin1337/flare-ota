@@ -99,6 +99,7 @@ export class Services {
   /**
    * `previous` republishes the last good bundle under new ids (devices only move to newer
    * `createdAt`, as with EAS republish); `embedded` sends devices back to their build's JS.
+   * Without a platform, it undoes the newest group: only the platforms that group published.
    */
   async rollback(branch: string, platform: Platform | null, to: "previous" | "embedded", actor: string): Promise<GroupSummary> {
     if (!NAME.test(branch)) throw new Invalid("Invalid branch name.");
@@ -118,7 +119,12 @@ export class Services {
     } else {
       const missing = targets.filter((t) => !t.target);
       if (missing.length) {
-        throw new Conflict(`No earlier bundle to go back to for ${missing.map((t) => t.platform).join(", ")}. Use to=embedded instead.`);
+        const names = missing.map((t) => t.platform).join(", ");
+        throw new Conflict(
+          missing.some((t) => t.reason === "already-rolled-back")
+            ? `${branch} is already rolled back for ${names}; nothing changed. Publish a fix, or promote an older group to ${branch} to go further back.`
+            : `No earlier bundle to go back to for ${names}. to=embedded returns those devices to the JS in their build.`,
+        );
       }
       const updates: PublishInput["updates"] = {};
       let expoConfig: Record<string, unknown> | undefined;
@@ -138,6 +144,7 @@ export class Services {
 
   async promote(groupId: string, branch: string, rolloutPercent: number, actor: string): Promise<GroupSummary> {
     if (!NAME.test(branch)) throw new Invalid("Invalid branch name.");
+    if (!Number.isInteger(rolloutPercent) || rolloutPercent < 1 || rolloutPercent > 100) throw new Invalid("rolloutPercent must be an integer from 1 to 100.");
     const updates = (await this.store.groupCandidates(groupId)).filter((u) => !u.rollbackToEmbedded && u.launchAsset);
     const source = await this.store.group(groupId);
     if (!source || updates.length === 0) throw new NotFound("Update group not found or has no bundle to promote.");
@@ -194,11 +201,9 @@ export class Services {
 
   async collectGarbage(actor: string) {
     const result = await this.store.collectGarbage();
-    if (result.hashes.length) {
-      await this.env.BUCKET.delete(result.hashes.map((hash) => `assets/${hash}`));
-      await this.store.deleteAssets(result.hashes);
-    }
-    const summary = { assets: result.hashes.length, prunedUpdates: result.prunedUpdates, staleGroups: result.staleGroups, devices: result.devices };
+    const forgotten = result.hashes.length ? await this.store.forgetAssets(result.hashes) : [];
+    if (forgotten.length) await this.env.BUCKET.delete(forgotten.map((hash) => `assets/${hash}`));
+    const summary = { assets: forgotten.length, prunedUpdates: result.prunedUpdates, staleGroups: result.staleGroups, devices: result.devices };
     if (summary.assets || summary.prunedUpdates || summary.staleGroups || summary.devices) await this.store.audit(actor, "gc", null, summary);
     return summary;
   }

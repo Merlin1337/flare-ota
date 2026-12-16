@@ -476,14 +476,14 @@ async function rollbackDialog(store: Store, branch: string): Promise<string> {
   const label = (p: string) => (p === "ios" ? "iOS" : "Android");
   const previous = await Promise.all(
     targets.map(async (t) => {
-      if (!t.target) return `<li><span class="chip paused">${label(t.platform)}</span>no earlier release</li>`;
+      if (!t.target) return `<li><span class="chip paused">${label(t.platform)}</span>${t.reason === "already-rolled-back" ? "already rolled back" : "no earlier release"}</li>`;
       const source = await store.group(t.target.groupId);
       return `<li><span class="chip live">${label(t.platform)}</span>${esc(source?.message || t.target.groupId.slice(0, 8))} <span style="color:var(--muted)">· ${esc(since(t.target.createdAt))}</span></li>`;
     }),
   );
   const canPrevious = targets.every((t) => t.target);
   return `<dialog id="rollback-dialog" class="modal"><form method="post" action="/actions/rollback" class="in" style="display:block"><input type="hidden" name="branch" value="${esc(branch)}">
-<h2 tabindex="-1" autofocus>Roll back ${esc(branch)}</h2><p class="sub" style="margin:0">Every device on this branch switches on its next launches. Nothing is deleted; you can publish again any time.</p>
+<h2 tabindex="-1" autofocus>Roll back ${esc(branch)}</h2><p class="sub" style="margin:0">Devices on this branch switch on their next launches, on the platforms of the latest release. Nothing is deleted; you can publish again any time.</p>
 <label class="choice"><input type="radio" name="to" value="previous" ${canPrevious ? "checked" : "disabled"}><b>To the previous release</b><small>Re-sends the last good bundle as a new update.</small><ul>${previous.join("")}</ul></label>
 <label class="choice"><input type="radio" name="to" value="embedded" ${canPrevious ? "" : "checked"}><b>To the app's built-in code</b><small>Devices drop every OTA update and run what shipped in their binary.</small></label>
 <div class="acts"><button type="submit" formmethod="dialog" formnovalidate>Cancel</button><button class="primary" style="background:var(--bad)">Roll back now</button></div></form></dialog>`;
@@ -498,7 +498,7 @@ async function confirmRollback(store: Store, actor: string, host: string, params
   const rows = await Promise.all(
     targets.map(async (t) => {
       if (to === "embedded") return `<div class="t"><span class="chip back">${label(t.platform)}</span><div><b>Back to the code built into the app</b><small>Devices drop every OTA update and run what shipped in their binary.</small></div></div>`;
-      if (!t.target) return `<div class="t"><span class="chip paused">${label(t.platform)}</span><div><b>No earlier release to go back to</b><small>Choose “the app's built-in code” instead.</small></div></div>`;
+      if (!t.target) return `<div class="t"><span class="chip paused">${label(t.platform)}</span><div><b>${t.reason === "already-rolled-back" ? "Already rolled back" : "No earlier release to go back to"}</b><small>${t.reason === "already-rolled-back" ? "Publish a fix, or promote an older release to go further back." : "Choose “the app's built-in code” instead."}</small></div></div>`;
       const source = await store.group(t.target.groupId);
       return `<div class="t"><span class="chip live">${label(t.platform)}</span><div><b>${esc(source?.message || t.target.groupId.slice(0, 8))}</b><small>published ${esc(since(t.target.createdAt))} · re-sent to every device as a new update</small></div></div>`;
     }),

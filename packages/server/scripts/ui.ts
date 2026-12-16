@@ -18,6 +18,7 @@ export const c = {
 
 const FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const WIDTH = 14;
+const pad = (label: string) => (label.length < WIDTH ? label.padEnd(WIDTH) : `${label}  `);
 const out = (text: string) => process.stdout.write(text);
 
 export function header(title: string, meta: string) {
@@ -28,9 +29,9 @@ export function section(title: string, hint = "") {
   out(`\n  ${c.bold(title)}${hint ? `  ${c.dim(hint)}` : ""}\n`);
 }
 
-export const ok = (label: string, detail = "") => out(`  ${c.green("✓")} ${label.padEnd(WIDTH)}${detail}\n`);
+export const ok = (label: string, detail = "") => out(`  ${c.green("✓")} ${pad(label)}${detail}\n`);
 export const warn = (text: string) => out(`  ${c.yellow("!")} ${c.yellow(text)}\n`);
-export const fail = (label: string, detail: string) => out(`  ${c.red("✗")} ${label.padEnd(WIDTH)}${c.red(detail)}\n`);
+export const fail = (label: string, detail: string) => out(`  ${c.red("✗")} ${pad(label)}${c.red(detail)}\n`);
 export const note = (text: string) => out(`    ${c.dim(text)}\n`);
 export const row = (label: string, value: string) => out(`    ${c.dim(label.padEnd(WIDTH))}${value}\n`);
 
@@ -60,7 +61,7 @@ export async function task<T>(label: string, run: (update: (detail: string) => v
     return result;
   } catch (error) {
     clear();
-    fail(label, (error as Error).message.split("\n")[0]!);
+    fail(label, (error as Error).message);
     if (error instanceof Error) Object.assign(error, { reported: true });
     throw error;
   }

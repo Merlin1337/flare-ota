@@ -2,14 +2,13 @@
 // scoped bearer tokens as the REST API. Tools come from @flare-ota/core so the stdio proxy in
 // the CLI exposes exactly the same contract.
 
-import { SERVER_TOOLS, isPlatform, type ToolDefinition } from "@flare-ota/core";
+import { FLARE_OTA_VERSION, SERVER_TOOLS, isPlatform, type ToolDefinition } from "@flare-ota/core";
 import { allows, type Principal } from "./auth.ts";
 import type { Env } from "./env.ts";
 import { Invalid, type Services } from "./services.ts";
 import { Conflict, NotFound, type Store } from "./store.ts";
 
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const VERSION = "0.1.0";
 
 interface RpcRequest {
   jsonrpc: "2.0";
@@ -33,6 +32,9 @@ function int(args: Args, key: string, fallback: number): number {
   return value;
 }
 
+/** `limit`: negative would mean "no limit" in SQL. */
+const limit = (args: Args, fallback: number, max: number) => Math.min(Math.max(int(args, "limit", fallback), 1), max);
+
 function optionalPlatform(args: Args) {
   const value = args.platform ?? null;
   if (value !== null && !isPlatform(value)) throw new Invalid("platform must be ios or android.");
@@ -43,10 +45,10 @@ export function toolHandlers(store: Store, services: Services): Record<string, H
   return {
     get_overview: () => store.overview(),
     list_channels: () => store.listChannels(),
-    list_groups: (a) => store.groups(str(a, "branch"), Math.min(int(a, "limit", 20), 100)),
+    list_groups: (a) => store.groups(str(a, "branch"), limit(a, 20, 100)),
     get_group: async (a) => (await store.group(str(a, "groupId"))) ?? Promise.reject(new NotFound("Update group not found.")),
-    get_metrics: (a) => store.metrics((a.branch as string | undefined) ?? null, optionalPlatform(a), Math.min(int(a, "limit", 10), 50)),
-    get_audit_log: (a) => store.auditLog(Math.min(int(a, "limit", 50), 200)),
+    get_metrics: (a) => store.metrics((a.branch as string | undefined) ?? null, optionalPlatform(a), limit(a, 10, 50)),
+    get_audit_log: (a) => store.auditLog(limit(a, 50, 200)),
     set_rollout: (a, p) => services.setRollout(str(a, "groupId"), int(a, "percent", 0), p.actor),
     pause_group: (a, p) => services.setPaused(str(a, "groupId"), true, p.actor),
     resume_group: (a, p) => services.setPaused(str(a, "groupId"), false, p.actor),
@@ -96,7 +98,7 @@ export async function handleMcp(request: Request, principal: Principal, store: S
       return rpcResult(message.id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "flare-ota", version: VERSION },
+        serverInfo: { name: "flare-ota", version: FLARE_OTA_VERSION },
         instructions: "Manage Expo OTA updates: inspect channels, groups and adoption metrics, change rollouts, pause, roll back, promote, and create preview links.",
       });
     }
@@ -108,7 +110,8 @@ export async function handleMcp(request: Request, principal: Principal, store: S
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
-          annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly && tool.name === "rollback" },
+          // Everything that changes what devices run asks for confirmation in clients that honour the hint.
+          annotations: { readOnlyHint: tool.readOnly, destructiveHint: !tool.readOnly && tool.name !== "create_preview_link" },
         })),
       });
     case "tools/call": {

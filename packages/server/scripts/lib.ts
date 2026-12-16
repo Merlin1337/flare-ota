@@ -27,11 +27,14 @@ export function envFileFor(app: string | undefined, stage: string): string {
  * clone and a Cloudflare account without colliding.
  */
 export function stageArgs(extra: NonNullable<ParseArgsConfig["options"]> = {}) {
-  const { values } = parseArgs({
+  const parsed = parseArgs({
+    // `pnpm run x -- --stage staging` hands the `--` over: parsed as is, it would hide --stage.
+    args: process.argv.slice(2).filter((arg) => arg !== "--"),
     options: { stage: { type: "string", default: "production" }, app: { type: "string" }, ...extra },
-    allowPositionals: true,
-    strict: false,
+    // A mistyped flag must stop here: ignoring `--stge staging` would act on production.
+    strict: true,
   });
+  const values: Record<string, unknown> = parsed.values;
   const stage = String(values.stage);
   if (!/^[a-z][a-z0-9-]{0,20}$/.test(stage)) throw new Error("--stage must be a short lowercase name");
   const app = typeof values.app === "string" ? values.app : undefined;
@@ -63,6 +66,16 @@ export function workerName(stage: string): string {
 
 const exec = promisify(execFile);
 
+/** cf draws a box around its errors: keep the text, on one line, so callers can show and match it. */
+export function cfError(output: string): string {
+  return output
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .split("\n")
+    .map((line) => line.replace(/^[\s│┌└]+/, "").trim())
+    .filter((line) => line && !/^\w*Error$/.test(line))
+    .join(" ");
+}
+
 /** Runs the project's cf CLI and returns stdout. CLOUDFLARE_ACCOUNT_ID selects the account. */
 export async function cf(args: string[], options: { cwd?: string } = {}): Promise<string> {
   try {
@@ -70,7 +83,7 @@ export async function cf(args: string[], options: { cwd?: string } = {}): Promis
     return stdout;
   } catch (error) {
     const e = error as { stderr?: string; stdout?: string; message: string };
-    throw new Error(`cf ${args[0]} ${args[1] ?? ""} failed:\n${(e.stderr || e.stdout || e.message).trim()}`);
+    throw new Error(`cf ${args[0]} ${args[1] ?? ""} failed: ${cfError(e.stderr || e.stdout || e.message)}`);
   }
 }
 
@@ -120,13 +133,13 @@ export async function ensureBucket(name: string): Promise<void> {
   console.log(`Created R2 bucket ${name}`);
 }
 
-export async function zoneFor(hostname: string): Promise<{ id: string; name: string }> {
+export async function zoneFor(hostname: string): Promise<{ id: string; name: string; accountId: string }> {
   const parts = hostname.split(".");
   for (let i = 0; i < parts.length - 1; i++) {
     const candidate = parts.slice(i).join(".");
-    const zones = await cfJson<{ id: string; name: string }[]>(["zones", "list", "--name", candidate]);
+    const zones = await cfJson<{ id: string; name: string; account: { id: string } }[]>(["zones", "list", "--name", candidate]);
     const zone = zones.find((z) => z.name === candidate);
-    if (zone) return zone;
+    if (zone) return { id: zone.id, name: zone.name, accountId: zone.account.id };
   }
   throw new Error(`No zone in this account contains ${hostname}.`);
 }

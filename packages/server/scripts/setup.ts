@@ -4,7 +4,9 @@
 // One server serves one app. For a second app, run setup again with another --app: it gets its
 // own Worker, database, bucket, settings file (.env.<app>.<stage>), certificate and keychain entries.
 //
-// 1. asks for the non-secret settings and saves them to .env.<stage> (gitignored)
+// 1. works out the settings from the Cloudflare login and the app (one question: which domain) and
+//    saves them to .env.<stage> (gitignored). Values set in the environment always win, and
+//    without a terminal (agents, CI, --yes) nothing is asked: it runs, or says what is missing.
 // 2. generates the code-signing key in memory and the certificate your app embeds
 //    (on macOS the key goes straight into the login keychain; elsewhere into a 0600 file you move
 //    to your password manager), plus the preview-link secret
@@ -12,49 +14,24 @@
 // 4. optional WAF rules, then a health check
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { createPrivateKey, generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { cfJson, env, keychainRead, keychainService, keychainWrite, stageArgs, upsertEnvFile, workerName, SERVER_DIR } from "./lib.ts";
+import { createInterface } from "node:readline/promises";
+import { checkHost, freeHosts, pickDomain, zoneOf, type Zone } from "./discover.ts";
+import { cf, cfJson, env, keychainRead, keychainService, keychainWrite, stageArgs, upsertEnvFile, workerName, zoneFor, SERVER_DIR } from "./lib.ts";
 import { c, exitCleanly, fail, header, note, ok, question, quietly, row, section, task, warn } from "./ui.ts";
 
 exitCleanly();
 
-const parsed = stageArgs();
-const { stage } = parsed;
-const { app, envFile, forward } = parsed;
-// Lines are queued as they arrive, so piped answers (CI, agents) are never lost between prompts.
-const rl = createInterface({ input: process.stdin });
-const pending: string[] = [];
-const waiters: ((line: string | null) => void)[] = [];
-let closed = false;
-rl.on("line", (line) => (waiters.length ? waiters.shift()!(line) : pending.push(line)));
-rl.on("close", () => {
-  closed = true;
-  while (waiters.length) waiters.shift()!(null);
-});
+const { stage, app, envFile, forward, values } = stageArgs({ yes: { type: "boolean", short: "y" }, "no-waf": { type: "boolean" } });
+const interactive = Boolean(process.stdin.isTTY) && !process.env.CI && values.yes !== true;
+const rl = interactive ? createInterface({ input: process.stdin, output: process.stdout }) : null;
 
-async function prompt(question: string): Promise<string | null> {
-  process.stdout.write(question);
-  if (pending.length) return pending.shift()!;
-  if (closed) return null;
-  return new Promise((resolve) => waiters.push(resolve));
-}
-
-async function ask(key: string, label: string, hint: string, fallback?: string): Promise<string> {
-  const current = env(key) ?? fallback;
-  const line = await prompt(question(label, hint, current));
-  const answer = line?.trim() || current || "";
-  if (!answer) {
-    if (line === null) throw new Error(`No value for ${key}: set it in the environment or ${envFile}.`);
-    return ask(key, label, hint, fallback);
-  }
-  // A terminal echoes what the user typed; piped answers (CI, agents) are echoed here instead.
-  if (line === null || !process.stdin.isTTY) process.stdout.write(`${answer}\n`);
-  process.env[key] = answer;
-  return answer;
+async function ask(label: string, hint: string, fallback?: string): Promise<string> {
+  if (!rl) throw new Error(`${label} is needed.`);
+  return (await rl.question(question(label, hint, fallback))).trim() || fallback || "";
 }
 
 /** Runs another setup script with its output captured (shown only if it fails). */
@@ -74,55 +51,113 @@ if (!env("FLARE_OTA_SETUP_WRAPPED")) header("setup", `${workerName(stage)} ${c.d
 note(`settings in ${envFile}`);
 
 section("Cloudflare");
-// The account comes from the Cloudflare login (OAuth): one account is picked automatically,
-// several are offered as a numbered list. Nobody copies an ID or an API key by hand.
-if (!env("CLOUDFLARE_ACCOUNT_ID")) {
-  let accounts: { id: string; name: string }[] = [];
-  try {
-    accounts = await cfJson<{ id: string; name: string }[]>(["accounts", "list"]);
-  } catch {
-    throw new Error("Not logged in to Cloudflare: run `npx cf auth login` (it opens your browser), then rerun setup.");
-  }
-  if (accounts.length === 0) throw new Error("This Cloudflare login has no account.");
-  let account = accounts[0]!;
-  if (accounts.length > 1) {
-    const nameWidth = Math.max(...accounts.map((a) => a.name.length)) + 3;
-    const numberWidth = String(accounts.length).length;
-    accounts.forEach((a, i) => process.stdout.write(`    ${c.flame(String(i + 1).padStart(numberWidth))}  ${a.name.padEnd(nameWidth)}${c.dim(a.id)}\n`));
-    const line = await prompt(question("Account", "for this server", `1-${accounts.length}`));
-    if (line === null || !process.stdin.isTTY) process.stdout.write(`${line ?? ""}\n`);
-    const choice = Number((line ?? "").trim());
-    if (!Number.isInteger(choice) || choice < 1 || choice > accounts.length) throw new Error("Pick an account by its number.");
-    account = accounts[choice - 1]!;
-  }
-  process.env.CLOUDFLARE_ACCOUNT_ID = account.id;
-  ok("Account", account.name);
-} else {
-  ok("Account", c.dim(env("CLOUDFLARE_ACCOUNT_ID")!));
+let zones: Zone[];
+try {
+  const listed = await cfJson<{ id: string; name: string; status: string; account: { id: string; name: string } }[]>(["zones", "list", "--per-page", "50"]);
+  zones = listed
+    .filter((z) => z.status === "active" && (!env("CLOUDFLARE_ACCOUNT_ID") || z.account.id === env("CLOUDFLARE_ACCOUNT_ID")))
+    .map((z) => ({ id: z.id, name: z.name, accountId: z.account.id, accountName: z.account.name }));
+} catch (error) {
+  throw new Error(`Could not read your Cloudflare domains: run \`npx cf auth login\` (it opens your browser), then rerun setup. (${(error as Error).message})`);
 }
 
+// The domain answers two questions at once: the hostnames and the account. Nobody copies an ID.
+let updatesHost = env("FLARE_OTA_UPDATES_HOST") ? checkHost(env("FLARE_OTA_UPDATES_HOST")!, "FLARE_OTA_UPDATES_HOST") : null;
+let zone = updatesHost ? zoneOf(updatesHost, zones) : null;
+if (updatesHost && !zone) {
+  // More than 50 domains: look this one up by name.
+  const found = await zoneFor(updatesHost);
+  if (env("CLOUDFLARE_ACCOUNT_ID") && found.accountId !== env("CLOUDFLARE_ACCOUNT_ID")) throw new Error(`${updatesHost} is not on a domain of account ${env("CLOUDFLARE_ACCOUNT_ID")}.`);
+  zone = { ...found, accountName: found.accountId };
+}
+if (!zone) {
+  if (zones.length === 0) throw new Error("This Cloudflare login has no active domain. Add one in the dashboard (https://dash.cloudflare.com → Add a domain), then rerun.");
+  if (zones.length === 1) zone = zones[0]!;
+  else if (!interactive) throw new Error(`Several domains to choose from: set FLARE_OTA_UPDATES_HOST (for example ota.${zones[0]!.name}) and rerun. Domains: ${zones.map((z) => z.name).join(", ")}.`);
+  else {
+    const width = Math.max(...zones.map((z) => z.name.length)) + 3;
+    zones.forEach((z, i) => process.stdout.write(`    ${c.flame(String(i + 1).padStart(2))}  ${z.name.padEnd(width)}${c.dim(z.accountName)}\n`));
+    while (!zone) {
+      const picked = pickDomain(await ask("Domain", "a number, or the full hostname devices will call"), zones);
+      if (picked) ({ zone, updatesHost } = picked);
+      else warn("Not one of these domains.");
+    }
+  }
+}
+process.env.CLOUDFLARE_ACCOUNT_ID = zone.accountId;
+ok("Domain", `${zone.name} ${c.dim(`· ${zone.accountName}`)}`);
+
+// Everything that only a human can switch on, checked together before anything is created.
+await task("Ready", async () => {
+  const [access, r2] = await Promise.allSettled([cfJson(["zero-trust", "organization", "get"]), cf(["r2", "buckets", "list"])]);
+  const blocked: string[] = [];
+  if (access.status === "rejected") blocked.push(`Zero Trust: open https://one.dash.cloudflare.com and pick a team name (free plan). ${c.dim((access.reason as Error).message)}`);
+  if (r2.status === "rejected") blocked.push(`R2: open https://dash.cloudflare.com/${zone.accountId}/r2 and enable it (free tier). ${c.dim((r2.reason as Error).message)}`);
+  if (blocked.length) throw new Error(`${blocked.length === 1 ? "One thing" : "Two things"} to switch on in Cloudflare first:\n${blocked.map((line) => `    - ${line}`).join("\n")}`);
+}, () => c.dim("Zero Trust and R2 are on"));
+
 section("Settings");
-const updatesHost = await ask("FLARE_OTA_UPDATES_HOST", "Updates host", "devices fetch updates here", stage === "production" ? "ota.example.com" : `ota-${stage}.example.com`);
-const dashboardHost = await ask("FLARE_OTA_DASHBOARD_HOST", "Dashboard host", "behind Cloudflare Access", updatesHost.replace(/^([^.]+)/, "$1-admin"));
-await ask("FLARE_OTA_ACCESS_EMAILS", "Dashboard emails", "comma-separated");
-const scheme = await ask("FLARE_OTA_APP_SCHEME", "App scheme", "app.json \"scheme\", for preview links");
-const settings: Record<string, string> = {
-  CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID!,
+const hasRecord = async (host: string) => (await cfJson<unknown[]>(["dns", "records", "list", "-z", zone.id, "--name", host])).length > 0;
+if (!updatesHost) {
+  const free = await freeHosts(zone.name, { stage, ...(app ? { app } : {}) }, hasRecord);
+  updatesHost = free.updates;
+  process.env.FLARE_OTA_DASHBOARD_HOST ??= free.dashboard;
+}
+let dashboardHost = checkHost(env("FLARE_OTA_DASHBOARD_HOST") ?? updatesHost.replace(/^([^.]+)/, "$1-admin"), "FLARE_OTA_DASHBOARD_HOST");
+let emails = env("FLARE_OTA_ACCESS_EMAILS") ?? "";
+if (!emails && !env("FLARE_OTA_ACCESS_EMAIL_DOMAINS")) {
+  const me = await cfJson<{ email?: string }>(["auth", "whoami"]).catch(() => null);
+  emails = me?.email ?? "";
+}
+// The CLI reads the scheme from the app it runs in; without one, preview links take --scheme.
+let scheme = env("FLARE_OTA_APP_SCHEME") ?? env("FLARE_OTA_DETECTED_SCHEME") ?? "";
+let waf = values["no-waf"] !== true && env("FLARE_OTA_WAF") !== "off";
+const show = () => {
+  row("Updates", `https://${updatesHost}`);
+  row("Dashboard", `https://${dashboardHost}`);
+  row("Admins", emails || env("FLARE_OTA_ACCESS_EMAIL_DOMAINS") || c.yellow("nobody yet"));
+  row("App scheme", scheme || c.dim("none (preview links will need --scheme)"));
+  row("WAF rules", waf ? `on ${c.dim(`· added to ${zone.name}, your own rules are kept`)}` : "off");
+};
+show();
+if (interactive) {
+  while ((!emails && !env("FLARE_OTA_ACCESS_EMAIL_DOMAINS")) || /^(e|edit|n|no)$/i.test(await ask("Deploy with these?", "Enter to go, e to edit"))) {
+    updatesHost = checkHost(await ask("Updates host", "devices fetch updates here", updatesHost), "Updates host");
+    dashboardHost = checkHost(await ask("Dashboard host", "behind Cloudflare Access", dashboardHost), "Dashboard host");
+    emails = await ask("Dashboard emails", "comma-separated", emails);
+    scheme = await ask("App scheme", "app.json \"scheme\", for preview links", scheme);
+    waf = !/^n/i.test(await ask("WAF rules", "recommended edge rules on the zone", waf ? "Y/n" : "n"));
+    show();
+  }
+}
+if (!emails && !env("FLARE_OTA_ACCESS_EMAIL_DOMAINS")) throw new Error("Who may open the dashboard? Set FLARE_OTA_ACCESS_EMAILS and rerun.");
+if (zoneOf(updatesHost, [zone]) === null || zoneOf(dashboardHost, [zone]) === null) throw new Error(`Both hostnames must be on ${zone.name}.`);
+Object.assign(process.env, { FLARE_OTA_UPDATES_HOST: updatesHost, FLARE_OTA_DASHBOARD_HOST: dashboardHost, FLARE_OTA_ACCESS_EMAILS: emails, FLARE_OTA_APP_SCHEME: scheme, FLARE_OTA_WAF: waf ? "on" : "off" });
+await upsertEnvFile(envFile, {
+  CLOUDFLARE_ACCOUNT_ID: zone.accountId,
   FLARE_OTA_UPDATES_HOST: updatesHost,
   FLARE_OTA_DASHBOARD_HOST: dashboardHost,
-  FLARE_OTA_ACCESS_EMAILS: process.env.FLARE_OTA_ACCESS_EMAILS!,
+  FLARE_OTA_ACCESS_EMAILS: emails,
   FLARE_OTA_APP_SCHEME: scheme,
-};
-if (app) settings.FLARE_OTA_NAME = app;
-await upsertEnvFile(envFile, settings);
+  FLARE_OTA_WAF: waf ? "on" : "off",
+  ...(app ? { FLARE_OTA_NAME: app } : {}),
+});
 
 section("Signing");
 const keyService = keychainService(stage, "signing-key-b64");
 const previewService = keychainService(stage, "preview-secret");
-let signingKey = env("FLARE_OTA_SIGNING_KEY") ?? (keychainRead(keyService) ? Buffer.from(keychainRead(keyService)!, "base64").toString() : null);
 const certDir = join(homedir(), ".flare-ota", workerName(stage));
 mkdirSync(certDir, { recursive: true, mode: 0o700 });
 const certPath = join(certDir, "certificate.pem");
+const keyPath = join(certDir, "signing-key.pem");
+const storedKey = keychainRead(keyService);
+let signingKey = env("FLARE_OTA_SIGNING_KEY") ?? (storedKey ? Buffer.from(storedKey, "base64").toString() : existsSync(keyPath) ? readFileSync(keyPath, "utf8") : null);
+// Shipped apps trust this certificate only: a new or different key would make them refuse every update.
+if (existsSync(certPath)) {
+  const restore = platform() === "darwin" ? `restore the keychain entry ${keyService}, or set FLARE_OTA_SIGNING_KEY` : `set FLARE_OTA_SIGNING_KEY`;
+  if (!signingKey) throw new Error(`${certPath} exists but its signing key is missing: ${restore}. If no app was ever shipped with this certificate, delete it and rerun.`);
+  if (!new X509Certificate(readFileSync(certPath)).checkPrivateKey(createPrivateKey(signingKey))) throw new Error(`The signing key does not match ${certPath}: ${restore}.`);
+}
 let backup: string | null = null;
 if (!signingKey) {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -132,7 +167,6 @@ if (!signingKey) {
     ok("Signing key", `new · keychain ${c.dim(keyService)}`);
     backup = `security find-generic-password -s ${keyService} -a flare-ota -w | pbcopy`;
   } else {
-    const keyPath = join(certDir, "signing-key.pem");
     writeFileSync(keyPath, signingKey, { mode: 0o600 });
     ok("Signing key", `new · ${keyPath} ${c.dim("(0600)")}`);
     warn("Move it to your password manager or CI secrets, then delete the file.");
@@ -147,7 +181,7 @@ if (!existsSync(certPath)) {
   execFileSync(
     "openssl",
     [
-      "req", "-x509", "-new", "-key", "/dev/stdin", "-sha256", "-days", "3650", "-subj", `/CN=${scheme} updates`,
+      "req", "-x509", "-new", "-key", "/dev/stdin", "-sha256", "-days", "3650", "-subj", `/CN=${scheme || workerName(stage)} updates`,
       "-addext", "keyUsage=critical,digitalSignature", "-addext", "extendedKeyUsage=critical,codeSigning", "-out", certPath,
     ],
     { input: signingKey, stdio: ["pipe", "ignore", "ignore"] },
@@ -164,52 +198,59 @@ process.env.FLARE_OTA_PREVIEW_SECRET = preview;
 ok("Previews", c.dim("signing secret for preview links"));
 
 section("Cloudflare resources");
-await task("Access", (update) => script("access.ts", update), () => `${dashboardHost} ${c.dim(`· ${env("FLARE_OTA_ACCESS_EMAILS")}`)}`);
+await task("Access", (update) => script("access.ts", update), () => `${dashboardHost} ${c.dim(`· ${emails}`)}`);
 process.loadEnvFile(envFile);
 await task("Deploy", (update) => script("deploy.ts", update), () => `${workerName(stage)} ${c.dim("· D1, R2, Worker")}`);
-const me = env("FLARE_OTA_ACCESS_EMAILS")!.split(",")[0]!.trim();
+const me = emails.split(",")[0]!.trim() || "bootstrap-admin";
 const tokenService = keychainService(stage, "admin-token");
-if (platform() === "darwin") {
+/** A rerun keeps the admin token it already stored, as long as the server still accepts it. */
+async function tokenWorks(token: string | null): Promise<boolean> {
+  if (!token) return false;
+  const response = await fetch(`https://${updatesHost}/api/v1/whoami`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) }).catch(() => null);
+  return response?.ok ?? false;
+}
+if (await tokenWorks(keychainRead(tokenService))) {
+  ok("Admin token", c.dim("existing token reused"));
+} else if (platform() === "darwin") {
   // The token goes to the keychain and is never printed (bootstrap-token --print to show it).
   await task("Admin token", (update) => script("bootstrap-token.ts", update, ["--name", me]), () => `keychain ${c.dim(tokenService)}`);
 } else {
   foreground("bootstrap-token.ts", ["--name", me]);
 }
-
-const wafLine = await prompt(question("WAF rules", "recommended edge rules on the zone", "Y/n"));
-if (wafLine === null || !process.stdin.isTTY) process.stdout.write(`${wafLine || "y"}\n`);
-const wafAnswer = (wafLine ?? "").trim().toLowerCase();
-if (wafAnswer !== "n" && wafAnswer !== "no") {
-  await task("WAF", (update) => script("waf.ts", update), () => `rules applied ${c.dim(`on the zone of ${updatesHost}`)}`);
-} else {
-  note("skipped: pnpm server:waf later");
-}
+if (waf) await task("WAF", (update) => script("waf.ts", update), () => `rules applied ${c.dim(`on ${zone.name}`)}`);
+else note("WAF skipped: pnpm server:waf later");
+rl?.close();
 
 section("Health check");
-const report = await script("doctor.ts", () => {}).catch((error: Error) => {
-  throw new Error(`doctor failed: ${error.message}`);
-});
-for (const line of report.split("\n")) {
-  const check = /^([✓✗]) ([^:]+): (.*)$/.exec(line.trim());
-  if (check) (check[1] === "✓" ? ok : fail)(check[2]!, check[3]!);
+// DNS and certificates of a new hostname take a moment: retry before reporting a failure.
+let report = "";
+for (let attempt = 0; attempt < 10; attempt++) {
+  const run = spawnSync("node", [join(SERVER_DIR, "scripts", "doctor.ts"), ...forward], { encoding: "utf8", env: process.env });
+  report = `${run.stdout}${run.stderr}`;
+  if (run.status === 0) break;
+  if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 6000));
 }
-rl.close();
+const results = [...report.matchAll(/^([✓✗]) ([^:\n]+): (.*)$/gm)];
+for (const [, mark, name, detail] of results) (mark === "✓" ? ok : fail)(name!, detail!);
+const healthy = results.length > 0 && results.every(([, mark]) => mark === "✓");
+if (results.length === 0) warn(report.trim());
 
 const secs = ((performance.now() - started) / 1000).toFixed(0);
-process.stdout.write(`\n  ${c.green("●")} ${c.bold("Server live")} ${c.dim(`in ${secs}s`)}\n\n`);
+process.stdout.write(`\n  ${healthy ? c.green("●") : c.yellow("●")} ${c.bold(healthy ? "Server live" : "Server deployed, but the health check is not green yet")} ${c.dim(`in ${secs}s`)}\n\n`);
 row("Updates", `https://${updatesHost}`);
 row("Dashboard", c.flame(`https://${dashboardHost}`));
 row("Certificate", certPath.replace(homedir(), "~"));
 if (platform() === "darwin") row("Admin token", `keychain ${c.dim(tokenService)}`);
-process.stdout.write(`\n  ${c.dim("Next, in your Expo app")}\n`);
-process.stdout.write(`    mkdir -p certs && cp ${certPath.replace(homedir(), "~")} certs/\n`);
-process.stdout.write(`    FLARE_OTA_URL=https://${updatesHost} npx flare-ota init --channel ${stage}\n`);
-note("then build a new binary: the URL and certificate are native settings");
+// `npx flare-ota setup` run inside an Expo app does this part itself.
+if (!env("FLARE_OTA_CONNECTS_APP")) {
+  process.stdout.write(`\n  ${c.dim("Next, in your Expo app")}\n`);
+  process.stdout.write(`    mkdir -p certs && cp ${certPath.replace(homedir(), "~")} certs/\n`);
+  process.stdout.write(`    FLARE_OTA_URL=https://${updatesHost} npx flare-ota init --channel ${stage}\n`);
+  note("then build a new binary: the URL and certificate are native settings");
+}
 if (backup) {
   process.stdout.write(`\n  ${c.yellow("!")} ${c.bold("Back up the signing key")} ${c.dim("losing it means a store build for every user")}\n`);
   process.stdout.write(`    ${backup}\n`);
 }
-process.stdout.write(`\n  ${c.dim("Redeploy later")}\n`);
-process.stdout.write(`    ${c.dim(`FLARE_OTA_SIGNING_KEY="$(security find-generic-password -s ${keyService} -a flare-ota -w | base64 -d)" \\`)}\n`);
-process.stdout.write(`    ${c.dim(`FLARE_OTA_PREVIEW_SECRET="$(security find-generic-password -s ${previewService} -a flare-ota -w)" \\`)}\n`);
-process.stdout.write(`    ${c.dim(`pnpm server:deploy ${forward.join(" ")}`)}\n\n`);
+process.stdout.write(`\n  ${c.dim("Update the server later:")} npx flare-ota upgrade${stage === "production" ? "" : ` --stage ${stage}`}${app ? ` --app ${app}` : ""}\n\n`);
+if (!healthy) process.exitCode = 1;

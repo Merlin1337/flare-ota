@@ -1,9 +1,11 @@
 import { X509Certificate, verify } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { compareVersions, FLARE_OTA_VERSION, PREVIEW_HEADER } from "@flare-ota/core";
+import { compareVersions, FLARE_OTA_VERSION, PLATFORMS, PREVIEW_HEADER, type Overview } from "@flare-ota/core";
 import { Client } from "./api.ts";
-import { expoConfig } from "./expo.ts";
+import { expoConfig, runtimeVersion } from "./expo.ts";
+import { reach } from "./reach.ts";
+import { short } from "./ui.ts";
 
 export interface Check {
   name: string;
@@ -118,5 +120,20 @@ export async function doctor(projectDir: string, client: Client): Promise<Check[
   const channel = config?.updates?.requestHeaders?.["expo-channel-name"] ?? "production";
   const probe = await probeSignature(client.options.server, channel, certificate);
   add("signed response", probe.ok, probe.detail, probe.warn);
+
+  // Would an update published from this checkout reach the devices in the field?
+  const overview = config && client.options.token ? await client.get<Overview>("/api/v1/overview").catch(() => null) : null;
+  if (overview) {
+    for (const platform of PLATFORMS) {
+      if (!overview.runtimes.some((rt) => rt.platform === platform)) continue;
+      try {
+        const version = await runtimeVersion(projectDir, platform);
+        const { devices, warning } = reach(overview, platform, version);
+        add(`${platform} reach`, !warning, warning ?? `${devices} device${devices === 1 ? "" : "s"} on this code's runtime ${short(version)}`, true);
+      } catch (error) {
+        add(`${platform} reach`, false, `cannot resolve the runtime version: ${(error as Error).message.split("\n")[0]}`, true);
+      }
+    }
+  }
   return checks;
 }

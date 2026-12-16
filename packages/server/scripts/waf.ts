@@ -4,9 +4,9 @@
 //  - device routes are GET/HEAD only, with bounded header sizes
 //  - /manifest is rate limited per IP (Free plan: one path-only rule, so it applies zone-wide)
 //   pnpm server:waf --stage production
-import { cfJson, env, requireEnv, stageArgs, step, zoneFor } from "./lib.ts";
+import { cfJson, env, requireEnv, stageArgs, step, upsertEnvFile, zoneFor } from "./lib.ts";
 
-const { stage } = stageArgs();
+const { stage, envFile } = stageArgs();
 const host = requireEnv("FLARE_OTA_UPDATES_HOST");
 const zone = await zoneFor(host);
 const tag = `flare-ota (${stage})`;
@@ -45,21 +45,25 @@ const clean = (rule: Record<string, unknown>) => Object.fromEntries(Object.entri
 async function existing(phase: string): Promise<Record<string, unknown>[]> {
   try {
     return (await cfJson<{ rules?: Record<string, unknown>[] }>(["rulesets", "entrypoint", "get", phase, "-z", zone.id])).rules ?? [];
-  } catch {
-    return [];
+  } catch (error) {
+    // Only "this zone has no rules yet" means empty. Any other failure must stop here: the next
+    // call replaces the whole ruleset and would drop the zone's own rules.
+    if (/could not find entrypoint ruleset/i.test((error as Error).message)) return [];
+    throw error;
   }
 }
 
 step(`Firewall rules on ${zone.name} for ${host}`);
 const others = (await existing("http_request_firewall_custom")).filter((r) => !String(r.description ?? "").startsWith(tag));
-await cfJson(["rulesets", "entrypoint", "update", "http_request_firewall_custom", "-z", zone.id, "--body", JSON.stringify({ rules: [...others.map(clean), ...custom] })]);
+await cfJson(["rulesets", "entrypoint", "replace", "http_request_firewall_custom", "-z", zone.id, "--body", JSON.stringify({ rules: [...others.map(clean), ...custom] })]);
+await upsertEnvFile(envFile, { FLARE_OTA_WAF: "on" });
 console.log(`Applied ${custom.length} rules (kept ${others.length} other rules).`);
 
 step("Rate limit on /manifest");
 const limits = await existing("http_ratelimit");
 const foreign = limits.filter((r) => !String(r.description ?? "").startsWith("flare-ota"));
 try {
-  await cfJson(["rulesets", "entrypoint", "update", "http_ratelimit", "-z", zone.id, "--body", JSON.stringify({ rules: [...foreign.map(clean), rateLimit] })]);
+  await cfJson(["rulesets", "entrypoint", "replace", "http_ratelimit", "-z", zone.id, "--body", JSON.stringify({ rules: [...foreign.map(clean), rateLimit] })]);
   console.log(`~${perTenSeconds} requests / 10 s / IP on /manifest. On the Free plan this rule matches the path on every hostname of ${zone.name}.`);
 } catch (error) {
   console.warn(`Rate limit not applied (${(error as Error).message.split("\n").at(-1)}). The Free plan allows one rate-limiting rule per zone.`);

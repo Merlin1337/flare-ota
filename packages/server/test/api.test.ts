@@ -1,5 +1,5 @@
 import { base64url, utf8 } from "@flare-ota/core";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { accessIdentity } from "../src/auth.ts";
 import type { Env } from "../src/env.ts";
 import { resetDeviceDebounce } from "../src/devices.ts";
@@ -141,6 +141,84 @@ describe("rollback and promote", () => {
     expect((await post("/api/v1/branches/production/rollback", admin, { to: "previous" })).status).toBe(409);
   });
 
+  const rollback = (body: unknown = {}) => post("/api/v1/branches/production/rollback", admin, body);
+  const live = async (platform = "ios") => {
+    const { json } = await check({ "expo-platform": platform });
+    return json.launchAsset ? (await h.fetch(new URL(json.launchAsset.url).pathname)).text() : (json.type as string);
+  };
+  const release = async (sources: { ios?: string; android?: string }) => {
+    const updates: Record<string, unknown> = {};
+    for (const [platform, source] of Object.entries(sources)) updates[platform] = await uploadBundle(h, publisher, source);
+    const response = await publish(h, publisher, { branch: "production", message: "release", updates });
+    expect(response.status).toBe(201);
+    return (await response.json()) as { id: string };
+  };
+
+  it("never brings the withdrawn bundle back when a rollback is repeated", async () => {
+    const good = await publishBundle("good");
+    await publishBundle("bad");
+    expect((await rollback()).status).toBe(201);
+    const again = await rollback();
+    expect(again.status).toBe(409);
+    expect(await again.text()).toContain("already rolled back for ios; nothing changed");
+    expect(await live()).toBe("good");
+    // A later bad release goes back to the restored bundle, even when the same code was sent again in between.
+    expect((await post(`/api/v1/groups/${good.id}/promote`, admin, { branch: "production" })).status).toBe(201);
+    await publishBundle("worse");
+    expect((await rollback()).status).toBe(201);
+    expect(await live()).toBe("good");
+  });
+
+  it("does not skip over a rollback to embedded", async () => {
+    await publishBundle("good");
+    await publishBundle("bad");
+    expect((await rollback({ to: "embedded" })).status).toBe(201);
+    expect((await rollback()).status).toBe(409);
+    await publishBundle("fix that fails");
+    expect((await rollback()).status).toBe(409);
+    expect(await live()).toBe("fix that fails");
+    expect((await rollback({ to: "embedded" })).status).toBe(201);
+  });
+
+  it("goes past bundles withdrawn by an earlier rollback", async () => {
+    await publishBundle("oldest");
+    await publishBundle("good");
+    await publishBundle("bad");
+    expect((await rollback()).status).toBe(201);
+    await publishBundle("good"); // same bytes as what is live
+    expect((await rollback()).status).toBe(201);
+    expect(await live()).toBe("oldest");
+  });
+
+  it("without a platform, leaves the platforms of older groups alone", async () => {
+    await release({ ios: "i1", android: "a1" });
+    await release({ ios: "i2", android: "a2" });
+    await release({ ios: "i3-bad" });
+    const response = await rollback();
+    expect(response.status).toBe(201);
+    expect(((await response.json()) as { updates: { platform: string }[] }).updates.map((u) => u.platform)).toEqual(["ios"]);
+    expect([await live("ios"), await live("android")]).toEqual(["i2", "a2"]);
+    expect((await rollback({ platform: "android" })).status).toBe(201);
+    expect(await live("android")).toBe("a1");
+  });
+
+  it("refuses to pause a rollback, which would offer the bad bundle again", async () => {
+    await publishBundle("good");
+    await publishBundle("bad");
+    const { id } = (await (await rollback()).json()) as { id: string };
+    expect((await post(`/api/v1/groups/${id}/pause`, admin)).status).toBe(409);
+    expect(await live()).toBe("good");
+  });
+
+  it("validates the rollout of a promotion", async () => {
+    const staged = await publishBundle("tested", {}, "staging");
+    for (const rolloutPercent of [0, 150, 33.3]) {
+      const response = await post(`/api/v1/groups/${staged.id}/promote`, admin, { branch: "production", rolloutPercent });
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("integer from 1 to 100");
+    }
+  });
+
   it("promotes a staging group to production", async () => {
     const staged = await publishBundle("tested", {}, "staging");
     const response = await post(`/api/v1/groups/${staged.id}/promote`, admin, { branch: "production" });
@@ -162,6 +240,19 @@ describe("preview links", () => {
     expect((await check({ "flare-preview": preview.token, "eas-client-id": crypto.randomUUID() })).json.id).toBe(canary.updates[0]!.id);
     // Without the header the same device stays on the channel's choice.
     expect((await check({ "expo-current-update-id": stable.updates[0]!.id })).json.type).toBe("noUpdateAvailable");
+  });
+
+  it("announces the previewed branch, or expo-updates would ignore the update", async () => {
+    await publishBundle("prod");
+    const staged = await publishBundle("staged", {}, "staging");
+    const { token } = (await (await post("/api/v1/previews", admin, { groupId: staged.id })).json()) as { token: string };
+    const preview = await check({ "flare-preview": token });
+    expect(preview.json.metadata).toEqual({ branchName: "staging" });
+    expect(preview.response.headers.get("expo-manifest-filters")).toBe('branchname="staging"');
+    // Still on the preview: the stored filter must keep matching it.
+    const next = await check({ "flare-preview": token, "expo-current-update-id": staged.updates[0]!.id });
+    expect(next.response.headers.get("expo-manifest-filters")).toBe('branchname="staging"');
+    expect((await check()).response.headers.get("expo-manifest-filters")).toBe('branchname="production"');
   });
 
   it("ignores tampered and revoked tokens", async () => {
@@ -244,6 +335,15 @@ describe("mcp", () => {
     expect(tools.result.tools.map((t) => t.name)).toContain("get_metrics");
   });
 
+  it("bounds limits and marks release-changing tools as destructive", async () => {
+    for (const source of ["a", "b", "c"]) await publishBundle(source);
+    const listed = (await (await rpc(admin, "tools/call", { name: "list_groups", arguments: { branch: "production", limit: -1 } })).json()) as { result: { structuredContent: { result: unknown[] } } };
+    expect(listed.result.structuredContent.result).toHaveLength(1);
+    const { result } = (await (await rpc(admin, "tools/list")).json()) as { result: { tools: { name: string; annotations: { destructiveHint: boolean } }[] } };
+    const destructive = result.tools.filter((t) => t.annotations.destructiveHint).map((t) => t.name);
+    expect(destructive).toEqual(["set_rollout", "pause_group", "resume_group", "rollback", "promote_group", "set_channel"]);
+  });
+
   it("runs admin tools and refuses them to read tokens", async () => {
     const group = await publishBundle("x", { rolloutPercent: 10 });
     const ok = (await (await rpc(admin, "tools/call", { name: "set_rollout", arguments: { groupId: group.id, percent: 40 } })).json()) as { result: { isError?: boolean } };
@@ -279,6 +379,36 @@ describe("dashboard", () => {
     expect(await withJwt({ ...good, aud: ["other"] })).toBeNull();
     expect(await withJwt({ ...good, iss: "https://evil.cloudflareaccess.com" })).toBeNull();
     expect(await withJwt({ ...good, exp: Date.now() / 1000 - 1 })).toBeNull();
+  });
+
+  it("picks up new Access keys without hammering the certs endpoint", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const newKey = async (kid: string) => {
+        const pair = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+        return { kid, pair, jwk: { ...(await crypto.subtle.exportKey("jwk", pair.publicKey)), kid } };
+      };
+      const [before, after] = [await newKey("old"), await newKey("new")];
+      let published = [before.jwk];
+      let fetches = 0;
+      const fetcher = (async () => (fetches++, Response.json({ keys: published }))) as unknown as typeof fetch;
+      const env = { ...h.env, ACCESS_TEAM_DOMAIN: "rotating.cloudflareaccess.com", ACCESS_AUD: "aud-1" };
+      const visit = async ({ kid, pair }: typeof before) => {
+        const head = base64url(utf8(JSON.stringify({ alg: "RS256", kid })));
+        const body = base64url(utf8(JSON.stringify({ aud: "aud-1", iss: "https://rotating.cloudflareaccess.com", exp: Date.now() / 1000 + 60, email: "dev@example.com" })));
+        const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, utf8(`${head}.${body}`)));
+        return accessIdentity(new Request("https://admin.test/", { headers: { "cf-access-jwt-assertion": `${head}.${body}.${base64url(sig)}` } }), env, fetcher);
+      };
+      expect(await visit(before)).toBe("dev@example.com");
+      published = [after.jwk];
+      expect(await visit(after)).toBeNull();
+      expect(fetches).toBe(1);
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(await visit(after)).toBe("dev@example.com");
+      expect(fetches).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders for an authenticated user and refuses cross-origin form posts", async () => {
@@ -356,6 +486,28 @@ describe("garbage collection", () => {
     expect(await response.json()).toMatchObject({ assets: 2 });
     expect(h.bucket.objects.has(`assets/${orphan.launchAsset.hash}`)).toBe(false);
     expect((await check()).json.launchAsset).toBeDefined();
+  });
+
+  it("keeps an asset that a publish reused after it was listed for deletion", async () => {
+    const { Store } = await import("../src/store.ts");
+    const store = new Store(h.db);
+    const { launchAsset } = await uploadBundle(h, publisher, "reused");
+    h.db.raw.exec("UPDATE assets SET touched_at = '2000-01-01T00:00:00.000Z'");
+    const { hashes } = await store.collectGarbage();
+    expect(hashes).toContain(launchAsset.hash);
+    expect(await store.missingAssets([launchAsset.hash])).toEqual([]); // the CLI now skips the upload
+    expect(await store.forgetAssets(hashes)).toHaveLength(hashes.length - 1);
+    expect((await store.existingAssets([launchAsset.hash])).size).toBe(1);
+  });
+
+  it("looks up thousands of hashes in one D1 call", async () => {
+    const { Store } = await import("../src/store.ts");
+    let calls = 0;
+    const counted = { ...h.db, batch: (statements: Parameters<typeof h.db.batch>[0]) => (calls++, h.db.batch(statements)) };
+    const { launchAsset } = await uploadBundle(h, publisher, "one");
+    const hashes = [launchAsset.hash, ...Array.from({ length: 2500 }, (_, i) => `${i}`.padStart(43, "x"))];
+    expect(await new Store(counted).missingAssets(hashes)).toHaveLength(2500);
+    expect(calls).toBe(1);
   });
 });
 

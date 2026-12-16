@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { isPlatform, PLATFORMS, type GroupSummary, type Platform, type UpdateMetrics } from "@flare-ota/core";
+import { isPlatform, PLATFORMS, type GroupSummary, type Overview, type Platform, type UpdateMetrics } from "@flare-ota/core";
 import { Client, resolveClientOptions } from "./api.ts";
 import { doctor } from "./doctor.ts";
 import { init } from "./init.ts";
@@ -16,8 +16,8 @@ const HELP = `flare-ota — self-hosted OTA updates for Expo on Cloudflare
 Usage: flare-ota <command> [options]
 
 Server
-  setup [--stage production] [--app <name>] [--dir <path>] [--ref <git ref>]
-                                                                  Fetch, install and deploy your server (guided)
+  setup [--stage production] [--app <name>] [--yes] [--no-waf] [--dir <path>] [--ref <git ref>]
+                                                                  Deploy your server; run it in your Expo app to connect it too
   upgrade [--stage production] [--app <name>] [--dir <path>]      Bring the deployed server to this CLI's version
 
 App setup
@@ -34,6 +34,7 @@ Releases
   preview <groupId> [--ttl <minutes>] [--scheme <scheme>]         Signed preview link + QR code
 
 Operations
+  overview                                                        Channels, active devices, runtimes, latest groups
   metrics [--branch <b>] [--platform p]                           Adoption per update
   channels [set <channel> <branch>]                               List or repoint channels
   tokens [create <name> --scope read|publish|admin | revoke <id>] Manage API/MCP tokens
@@ -71,6 +72,8 @@ const { values: flags, positionals } = parseArgs({
     app: { type: "string" },
     dir: { type: "string" },
     ref: { type: "string" },
+    yes: { type: "boolean", short: "y" },
+    "no-waf": { type: "boolean" },
     help: { type: "boolean", short: "h" },
   },
 });
@@ -146,7 +149,7 @@ async function main() {
 
   switch (command) {
     case "setup": {
-      await setup({ stage: flags.stage ?? "production", ...(flags.app ? { app: flags.app } : {}), ...(flags.dir ? { dir: flags.dir } : {}), ...(flags.ref ? { ref: flags.ref } : {}) });
+      await setup({ projectDir, yes: Boolean(flags.yes), noWaf: Boolean(flags["no-waf"]), stage: flags.stage ?? "production", ...(flags.app ? { app: flags.app } : {}), ...(flags.dir ? { dir: flags.dir } : {}), ...(flags.ref ? { ref: flags.ref } : {}) });
       return;
     }
     case "upgrade": {
@@ -240,6 +243,19 @@ async function main() {
         metrics
           .map((m) => `${m.updateId}  ${m.platform.padEnd(8)} ${m.paused ? "paused" : `${m.rolloutPercent}%`.padStart(4)}  running ${m.running}/${m.population}  served ${m.served}  failed ${m.failed}`)
           .join("\n") || "No updates yet.",
+      );
+      return;
+    }
+    case "overview": {
+      const overview = await client().get<Overview>("/api/v1/overview");
+      out(overview, () =>
+        [
+          `Devices   ${overview.devices.last24h} in 24 h, ${overview.devices.last30d} in 30 days`,
+          `Channels  ${overview.channels.map((ch) => `${ch.name} → ${ch.branch}`).join(", ")}`,
+          ...overview.runtimes.map((rt) => `Runtime   ${rt.platform.padEnd(8)} ${rt.runtimeVersion}  ${rt.devices} devices`),
+          "",
+          overview.latest.map(describeGroup).join("\n") || "No update groups.",
+        ].join("\n"),
       );
       return;
     }

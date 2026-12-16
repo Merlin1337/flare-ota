@@ -52,9 +52,11 @@ interface Jwk {
 
 const jwksCache = new Map<string, { at: number; keys: Jwk[] }>();
 
-async function accessKeys(teamDomain: string, fetcher: typeof fetch): Promise<Jwk[]> {
+/** Cached for an hour; an unknown key id (Access rotated its keys) refetches, at most once a minute. */
+async function accessKeys(teamDomain: string, kid: string, fetcher: typeof fetch): Promise<Jwk[]> {
   const cached = jwksCache.get(teamDomain);
-  if (cached && Date.now() - cached.at < 60 * 60 * 1000) return cached.keys;
+  const maxAge = cached?.keys.some((key) => key.kid === kid) ? 60 * 60 * 1000 : 60 * 1000;
+  if (cached && Date.now() - cached.at < maxAge) return cached.keys;
   const response = await fetcher(`https://${teamDomain}/cdn-cgi/access/certs`);
   if (!response.ok) throw new Error(`Access certs: HTTP ${response.status}`);
   const { keys } = (await response.json()) as { keys: Jwk[] };
@@ -78,7 +80,7 @@ export async function accessIdentity(request: Request, env: Env, fetcher: typeof
   try {
     const header = JSON.parse(new TextDecoder().decode(fromBase64url(head))) as { alg?: string; kid?: string };
     if (header.alg !== "RS256" || !header.kid) return null;
-    const jwk = (await accessKeys(team, fetcher)).find((key) => key.kid === header.kid);
+    const jwk = (await accessKeys(team, header.kid, fetcher)).find((key) => key.kid === header.kid);
     if (!jwk) return null;
     const key = await crypto.subtle.importKey(
       "jwk",

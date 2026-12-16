@@ -30,19 +30,24 @@ Prerequisites: a Cloudflare account with a zone, Zero Trust and R2 enabled once 
 and pick a team name") and wait.
 
 ```sh
-npx flare-ota setup --stage production [--app <name>]   # fetches the server into ~/.flare-ota/server, installs, logs in, guides
+cd <the Expo app> && FLARE_OTA_UPDATES_HOST=ota.<domain> npx flare-ota setup --yes [--stage staging] [--app <name>]
 ```
 
-Cloudflare login is OAuth in the browser (`cf auth login`, opened by setup when needed): never ask
-the user for an API key or account ID; setup reads the account from the login. To prefill answers,
-pass `FLARE_OTA_UPDATES_HOST`, `FLARE_OTA_DASHBOARD_HOST`, `FLARE_OTA_ACCESS_EMAILS`,
-`FLARE_OTA_APP_SCHEME` (and `CLOUDFLARE_ACCOUNT_ID` if they have several accounts) as environment
-variables in the command you hand over.
+Everything else is worked out: account, dashboard hostname, dashboard e-mail, app scheme. Never ask
+the user for an API key or account ID. Without `FLARE_OTA_UPDATES_HOST`, setup picks the domain when the
+login has only one, and otherwise stops and lists them: ask the user which one. Override the rest
+with `FLARE_OTA_DASHBOARD_HOST`, `FLARE_OTA_ACCESS_EMAILS`, `FLARE_OTA_APP_SCHEME`, `--no-waf`.
 
-**Hand setup to the user.** It creates DNS records, an Access application and WAF rules on their
-zone; agent permission systems often block that, and it is theirs to approve anyway. Give them the
-exact command to run themselves (in Claude Code, prefixed with `!`), then continue from its output.
-The same goes for `access`, `waf` and `deploy-token`.
+Without a terminal it never waits: it stops and says what is missing. "no Cloudflare session" or
+"lacks: …" means the user runs `npx cf auth login` (a browser opens); R2 or Zero Trust off means
+they open the link it prints. Then rerun the same command: every step is reused.
+
+**Setup needs the user's go**: it creates DNS records, an Access application and WAF rules on their
+zone. Tell them the domain and what it creates. If your permissions block the command, do not work
+around it: give them that exact command to run (in Claude Code, prefixed with `!`) and continue from
+its output. The same goes for `access`, `waf` and `deploy-token`.
+
+Run inside an Expo app, setup also connects it (certificate and `app.json`) and prints what is left.
 
 One server serves one app. For a second app, use `--app <name>` on setup and every
 `pnpm server:*` script: it keeps its own Worker, database, settings file, certificate and keychain entries.
@@ -62,8 +67,11 @@ permissions block it.
 
 ## Connect an Expo app
 
+Setup run from the app's folder already did steps 2 and 3, except with a dynamic `app.config.*`.
+
 1. `npx expo install expo-updates` and `npm i flare-ota` in the app.
-2. Copy the certificate printed by setup to `certs/certificate.pem`; commit it.
+2. Copy `~/.flare-ota/<name>/certificate.pem` (`<name>` is `flare-ota` without `--app`) to
+   `certs/certificate.pem`; commit it.
 3. `FLARE_OTA_URL=https://<updates-host> npx flare-ota init --channel production`.
    With a dynamic `app.config.*`, merge the printed fields instead. For staging builds, use the
    `OTA_STAGE` pattern in `docs/expo-app.md` so store builds keep `app.json` exactly.
@@ -77,6 +85,8 @@ permissions block it.
 ## Everyday operations
 
 ```sh
+npx flare-ota doctor                                          # before publishing: setup, and which devices this code can reach
+npx flare-ota overview                                        # channels, devices, runtimes, latest groups
 npx flare-ota publish --branch staging -m "…"                 # staging: no confirmation needed
 npx flare-ota publish --branch production -m "…" --rollout 10 # ask first
 npx flare-ota metrics --branch production                     # watch running / failed
@@ -91,8 +101,18 @@ npx flare-ota preview <groupId> --ttl 60                      # QR for one devic
 IPs on production. Do not reach for `--allow-local`: set the production values in the shell or pass
 `--profile <eas build profile>` to reuse that profile's `env` block.
 
-A native change (new native module, permissions, `app.json` native fields) changes the
-fingerprint: an OTA cannot deliver it. Tell the user a store build is needed.
+A native change (new native module, permissions, `app.json` fields, even an Android-only one for
+iOS) changes the fingerprint: an OTA cannot deliver it. `doctor` (`ios reach` / `android reach`) and
+`publish` (`warnings`, also in `--json`) say when no device runs the current runtime: the publish
+would succeed and reach nobody. Tell the user a store build is needed, or publish from a checkout
+of the commit that build came from plus the JS fix.
+
+`rollback` goes back to the bundle before the latest release, for the platforms of that release.
+Run twice, it changes nothing the second time (409 "already rolled back"): to go further back, use
+`promote <older groupId>` or `--to embedded`.
+
+Reading `metrics`: an update downloads on one launch and applies on the next. `served` minus
+`running` is mostly devices that have not reopened the app; only `failed` means a broken launch.
 
 ## CI and MCP
 

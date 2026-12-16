@@ -8,7 +8,7 @@ import { platform } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { compareVersions, FLARE_OTA_VERSION } from "@flare-ota/core";
-import { captured, prepareServer, type SetupOptions } from "./setup.ts";
+import { captured, forwardArgs, prepareServer, settingsFile, type SetupOptions } from "./setup.ts";
 import { c, terminal } from "./ui.ts";
 
 function keychain(service: string): string | null {
@@ -31,13 +31,13 @@ export async function upgrade(options: SetupOptions): Promise<void> {
   const r = terminal();
   const { dir, shown, serverDir } = await prepareServer(options, "upgrade", r);
 
-  const settingsFile = join(dir, options.app ? `.env.${options.app}.${options.stage}` : `.env.${options.stage}`);
-  if (!existsSync(settingsFile)) {
+  const file = settingsFile(dir, options);
+  if (!existsSync(file)) {
     throw new Error(`No settings for ${options.app ?? "flare-ota"} (${options.stage}) in ${shown}. Run \`npx flare-ota setup\` first, or pass --dir to where you ran it.`);
   }
-  const settings = parseEnv(readFileSync(settingsFile, "utf8")) as Record<string, string | undefined>;
+  const settings = parseEnv(readFileSync(file, "utf8")) as Record<string, string | undefined>;
   const host = settings.FLARE_OTA_UPDATES_HOST;
-  if (!host) throw new Error(`${settingsFile} has no FLARE_OTA_UPDATES_HOST.`);
+  if (!host) throw new Error(`${file} has no FLARE_OTA_UPDATES_HOST.`);
   const base = options.app ?? settings.FLARE_OTA_NAME ?? "flare-ota";
   const worker = options.stage === "production" ? base : `${base}-${options.stage}`;
 
@@ -56,11 +56,10 @@ export async function upgrade(options: SetupOptions): Promise<void> {
   if (before && compareVersions(before, FLARE_OTA_VERSION) > 0) {
     throw new Error(`The server runs ${before}, newer than this CLI (${FLARE_OTA_VERSION}). Update the CLI instead: npm i flare-ota@latest.`);
   }
-  const forward = ["--stage", options.stage, ...(options.app ? ["--app", options.app] : [])];
   await r.step(
     "Deploy",
     (step) =>
-      captured("node", [join(serverDir, "scripts", "deploy.ts"), ...forward], serverDir, step.update, {
+      captured("node", [join(serverDir, "scripts", "deploy.ts"), ...forwardArgs(options)], serverDir, step.update, {
         ...process.env,
         FLARE_OTA_SIGNING_KEY: signingKey,
         ...(preview ? { FLARE_OTA_PREVIEW_SECRET: preview } : {}),

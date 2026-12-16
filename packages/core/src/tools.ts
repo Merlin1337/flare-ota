@@ -38,7 +38,7 @@ export const SERVER_TOOLS: ToolDefinition[] = [
     limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
   }, ["branch"]),
   tool("get_group", "read", "Details of one update group: message, commit, actor, per-platform updates and rollout.", { groupId }, ["groupId"]),
-  tool("get_metrics", "read", "Adoption per update: devices served, running, failed, out of the eligible population.", {
+  tool("get_metrics", "read", "Adoption per update: devices served, running, failed, out of the eligible population. An update downloads on one launch and applies on the next, so served minus running is mostly devices that have not reopened the app, not failures.", {
     branch,
     platform,
     limit: { type: "integer", minimum: 1, maximum: 50, default: 10 },
@@ -52,7 +52,7 @@ export const SERVER_TOOLS: ToolDefinition[] = [
   }, ["groupId", "percent"]),
   tool("pause_group", "admin", "Stop offering an update group to devices that do not run it yet. Devices already on it keep it.", { groupId }, ["groupId"]),
   tool("resume_group", "admin", "Resume offering a paused update group.", { groupId }, ["groupId"]),
-  tool("rollback", "admin", "Roll a branch back: republish the previous bundle, or send devices back to the JS embedded in their build.", {
+  tool("rollback", "admin", "Roll a branch back: republish the previous bundle, or send devices back to the JS embedded in their build. Without platform, undoes the newest group (only the platforms it published). Refused when the branch is already rolled back, so it is safe to retry.", {
     branch,
     platform,
     to: { type: "string", enum: ["previous", "embedded"], default: "previous" },
@@ -74,11 +74,12 @@ export const SERVER_TOOLS: ToolDefinition[] = [
 ];
 
 export const LOCAL_TOOLS: ToolDefinition[] = [
-  tool("publish_update", "publish", "Export the Expo app in projectDir and publish it as a new update group.", {
+  tool("publish_update", "publish", "Export the Expo app in projectDir and publish it as a new update group. Returns the checks, the devices it can reach per platform and any warning (for example a native change that needs a store build).", {
     projectDir: { type: "string", description: "Absolute path of the Expo app." },
     branch,
     message: { type: "string" },
     platform,
+    profile: { type: "string", description: "eas.json build profile whose env the export also uses (EXPO_PUBLIC_* values), e.g. production." },
     rolloutPercent: { type: "integer", minimum: 1, maximum: 100, default: 100 },
   }, ["projectDir", "branch", "message"]),
 ];

@@ -14,27 +14,40 @@ From zero to an update on a device. Budget 20 minutes, plus one native build.
 
 ## 1. Deploy the server
 
+From your Expo app's folder:
+
 ```sh
-npx flare-ota setup --stage production
+npx flare-ota setup
 ```
 
-This fetches the server source at the CLI's version into `~/.flare-ota/server` (`--dir` to choose),
-installs it with pnpm, opens the Cloudflare login if needed, then runs the guided setup. From a
-clone of this repo, `pnpm install && npx cf auth login && pnpm server:setup --stage production` is
-the same thing. Later deploys run from that folder: `pnpm server:deploy --stage production`.
+It asks for one thing, the domain to use, then shows what it is about to create and waits for Enter:
 
-Cloudflare login is OAuth in your browser: no API key to create or paste. `setup` picks your
-account from that login (a numbered list if you have several), asks for two hostnames (updates and
-dashboard), the emails allowed on the dashboard and your app's URL scheme, then:
+- **Login**: an existing `cf` session on the machine is reused. Your browser only opens when there is
+  none, or when it lacks a permission setup needs (it says which). No API key to create or paste.
+- **Account and hostnames**: they follow from the domain. `ota.<domain>` and `ota-admin.<domain>`,
+  or the next free names if those already have a DNS record.
+- **Dashboard access**: the e-mail of your Cloudflare login. **App scheme**: read from your app config.
+- **R2 and Zero Trust** are checked first. If one is off, setup lists it with its link and stops
+  before creating anything.
 
-1. generates the code-signing key **in memory** and the certificate your app embeds
-   (macOS: the key goes to the login keychain; Linux: a 0600 file you move to your password manager);
+Type `e` at the summary to change any of these. Then setup:
+
+1. generates the code-signing key and the certificate your app embeds (macOS: the key goes to the
+   login keychain; Linux: a 0600 file you move to your password manager). A rerun reuses the key,
+   and refuses one that does not match the certificate;
 2. creates the Cloudflare Access application for the dashboard;
 3. creates the D1 database, applies migrations, deploys the Worker with its secrets;
 4. creates a first **admin** token: on macOS it goes to the login keychain
    (`flare-ota.<name>.admin-token`, account `flare-ota`) and is never printed; elsewhere, or with
    `bootstrap-token --print`, it is printed once;
-5. optionally applies the WAF rules; then runs `doctor`.
+5. applies the WAF rules (`--no-waf` to skip them) next to the rules your zone already has, then
+   runs the health check;
+6. in an Expo app, copies the certificate and writes the update settings (step 2 below). An app
+   that already uses another update server or certificate is left as it is.
+
+The server source goes to `~/.flare-ota/server` (`--dir` to choose), at the CLI's version. From a
+clone of this repo, `pnpm install && npx cf auth login && pnpm server:setup` runs the same setup,
+without step 6. `--stage staging` creates a separate server for staging.
 
 Everything it does is a script you can rerun on its own (`packages/server/scripts/`):
 `access`, `migrate`, `deploy`, `bootstrap-token`, `waf`, `deploy-token`, `doctor`.
@@ -43,14 +56,18 @@ Everything it does is a script you can rerun on its own (`packages/server/script
 (`pnpm server:deploy --stage production --app myapp`): it gets its own Worker, database, bucket,
 settings file (`.env.<name>.<stage>`), certificate folder (`~/.flare-ota/<name>/`) and keychain entries.
 
-**Without prompts** (CI, or an agent preparing the run): every answer can come from the
-environment instead: `CLOUDFLARE_ACCOUNT_ID`, `FLARE_OTA_UPDATES_HOST`, `FLARE_OTA_DASHBOARD_HOST`,
-`FLARE_OTA_ACCESS_EMAILS`, `FLARE_OTA_APP_SCHEME`. With stdin closed, setup accepts the defaults and
-stops on anything it still needs.
+**Without prompts** (CI, an agent, `--yes`): nothing is asked when there is no terminal. Setup uses
+the defaults above and stops with a clear message if it cannot choose, for example when the login
+has several domains. Any answer can come from the environment: `FLARE_OTA_UPDATES_HOST`,
+`FLARE_OTA_DASHBOARD_HOST`, `FLARE_OTA_ACCESS_EMAILS`, `FLARE_OTA_APP_SCHEME`, `CLOUDFLARE_ACCOUNT_ID`.
+
+```sh
+FLARE_OTA_UPDATES_HOST=ota.your-domain.com npx flare-ota setup --yes
+```
 
 **Using an AI agent?** Setup creates DNS records, an Access application and WAF rules on your zone.
-Agents that guard infrastructure changes (Claude Code's auto mode, for one) will refuse it: run
-setup yourself, then let the agent take over.
+Agents that guard infrastructure changes may refuse to run it: run that one command yourself, then
+let the agent take over.
 
 Back up the signing key now. Installed apps only trust its certificate: losing the key means a
 new store build for everyone.
@@ -74,6 +91,11 @@ as it is, never moved.
 cd your-expo-app
 npx expo install expo-updates
 npm i flare-ota      # a dependency, not a devDependency: the app imports flare-ota/expo
+```
+
+If you ran `setup` from this folder, the rest is done: go to the native build. Otherwise:
+
+```sh
 mkdir -p certs && cp ~/.flare-ota/flare-ota/certificate.pem certs/
 export FLARE_OTA_URL=https://ota.example.com
 npx flare-ota init --channel production
@@ -107,7 +129,7 @@ start. The dashboard shows the device moving to the new update.
 npx flare-ota publish --branch production --message "Risky change" --rollout 10
 npx flare-ota metrics --branch production
 npx flare-ota rollout <groupId> 50
-npx flare-ota rollback --branch production            # back to the previous bundle
+npx flare-ota rollback --branch production            # back to the bundle before the latest release
 npx flare-ota rollback --branch production --to embedded
 ```
 

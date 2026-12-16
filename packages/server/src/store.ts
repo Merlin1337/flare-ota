@@ -3,7 +3,7 @@
 import type {
   AppIdentity, AssetRef, AuditEntry, GroupKind, GroupSummary, Overview, Platform, PublishInput, Scope, TokenSummary, UpdateMetrics, UpdateSummary,
 } from "@flare-ota/core";
-import type { D1Database } from "./env.ts";
+import type { D1Database, D1PreparedStatement } from "./env.ts";
 import type { Candidate } from "./protocol.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -78,6 +78,14 @@ export interface PublishOptions {
   rollbackToEmbedded?: Partial<Record<Platform, { runtimeVersion: string }>>;
 }
 
+export interface RollbackTarget {
+  platform: Platform;
+  runtimeVersion: string;
+  target: Candidate | null;
+  /** Why there is no target: the live update is itself a rollback, or nothing earlier is left. */
+  reason: "already-rolled-back" | "no-earlier-bundle" | null;
+}
+
 const SELECT_UPDATE = `SELECT u.*, g.branch_name FROM updates u JOIN update_groups g ON g.id = u.group_id`;
 
 export class Store {
@@ -130,16 +138,10 @@ export class Store {
 
   /** Returns the hashes the server does not have yet, and marks the others as recently used so GC spares them. */
   async missingAssets(hashes: string[]): Promise<string[]> {
-    const present = new Set<string>();
-    for (let i = 0; i < hashes.length; i += 90) {
-      const chunk = hashes.slice(i, i + 90);
-      const marks = chunk.map(() => "?").join(",");
-      const { results } = await this.db.prepare(`SELECT hash FROM assets WHERE hash IN (${marks})`).bind(...chunk).all<{ hash: string }>();
-      for (const row of results) present.add(row.hash);
-      if (results.length) {
-        await this.db.prepare(`UPDATE assets SET touched_at = ? WHERE hash IN (${marks})`).bind(now(), ...chunk).run();
-      }
-    }
+    const at = now();
+    const present = await this.inChunks(hashes, (marks, chunk) =>
+      this.db.prepare(`UPDATE assets SET touched_at = ? WHERE hash IN (${marks}) RETURNING hash`).bind(at, ...chunk),
+    );
     return hashes.filter((hash) => !present.has(hash));
   }
 
@@ -157,13 +159,22 @@ export class Store {
   }
 
   async existingAssets(hashes: string[]): Promise<Set<string>> {
-    const found = new Set<string>();
+    return this.inChunks(hashes, (marks, chunk) => this.db.prepare(`SELECT hash FROM assets WHERE hash IN (${marks})`).bind(...chunk));
+  }
+
+  /**
+   * Runs one statement per 90 hashes (D1 binds at most 100 values) and collects the hashes they
+   * return. Sent as one batch: Workers Free allows 50 D1 queries per request.
+   */
+  private async inChunks(hashes: string[], statement: (marks: string, chunk: string[]) => D1PreparedStatement): Promise<Set<string>> {
+    const statements: D1PreparedStatement[] = [];
     for (let i = 0; i < hashes.length; i += 90) {
       const chunk = hashes.slice(i, i + 90);
-      const { results } = await this.db.prepare(`SELECT hash FROM assets WHERE hash IN (${chunk.map(() => "?").join(",")})`).bind(...chunk).all<{ hash: string }>();
-      for (const row of results) found.add(row.hash);
+      statements.push(statement(chunk.map(() => "?").join(","), chunk));
     }
-    return found;
+    if (statements.length === 0) return new Set();
+    const results = await this.db.batch(statements);
+    return new Set(results.flatMap((r) => (r.results as { hash: string }[]).map((row) => row.hash)));
   }
 
   // ---- publishing ----
@@ -268,33 +279,68 @@ export class Store {
   }
 
   async setPaused(groupId: string, paused: boolean): Promise<void> {
-    if (!(await this.group(groupId))) throw new NotFound("Update group not found.");
+    const group = await this.group(groupId);
+    if (!group) throw new NotFound("Update group not found.");
+    if (paused && (await this.isRollback(group))) {
+      throw new Conflict("This group is a rollback: pausing it would offer the release it withdrew again. Publish a fix or promote another group instead.");
+    }
     await this.db.prepare("UPDATE updates SET paused = ? WHERE group_id = ?").bind(paused ? 1 : 0, groupId).run();
+  }
+
+  /** A group that put the whole branch back on an earlier state: the embedded bundle, or an older group of the same branch. */
+  private async isRollback(group: GroupSummary): Promise<boolean> {
+    if (group.kind === "rollback-embedded") return true;
+    if (!group.sourceGroupId || group.updates.some((u) => u.rolloutPercent < 100)) return false;
+    return (await this.group(group.sourceGroupId))?.branch === group.branch;
   }
 
   /**
    * The bundle each platform should go back to: the newest earlier bundle on the branch that
-   * differs from what is live now and whose assets still exist.
+   * differs from what is live now and whose assets still exist. Withdrawn bundles never qualify:
+   * an earlier rollback takes everything between itself and its source out of the running, and a
+   * live rollback has no target at all, so a repeated call cannot bring the bad bundle back.
+   * Without a platform, only the platforms of the newest group: the others did not change.
    */
-  async rollbackTargets(branch: string, platform: Platform | null): Promise<{ platform: Platform; runtimeVersion: string; target: Candidate | null }[]> {
+  async rollbackTargets(branch: string, platform: Platform | null): Promise<RollbackTarget[]> {
     const { results } = await this.db
-      .prepare(`${SELECT_UPDATE} WHERE g.branch_name = ? AND g.published_at IS NOT NULL ${platform ? "AND u.platform = ?" : ""} ORDER BY u.created_at DESC, u.rowid DESC LIMIT 200`)
+      .prepare(
+        `SELECT u.*, g.branch_name, s.id AS restored_group_id FROM updates u JOIN update_groups g ON g.id = u.group_id
+         LEFT JOIN update_groups s ON s.id = g.source_group_id AND s.branch_name = g.branch_name
+         WHERE g.branch_name = ? AND g.published_at IS NOT NULL ${platform ? "AND u.platform = ?" : ""} ORDER BY u.created_at DESC, u.rowid DESC LIMIT 200`,
+      )
       .bind(...(platform ? [branch, platform] : [branch]))
-      .all<UpdateRow & { pruned_at: string | null }>();
-    const out: { platform: Platform; runtimeVersion: string; target: Candidate | null }[] = [];
+      .all<UpdateRow & { pruned_at: string | null; restored_group_id: string | null }>();
+    const out: RollbackTarget[] = [];
     const seen = new Set<string>();
     for (const row of results) {
       // Only the runtime that is live now on each platform: older binaries keep what they run.
-      const key = row.platform;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const live = toCandidate(row);
-      const liveHash = live.launchAsset?.hash ?? null;
-      const target = results
-        .filter((r) => r.platform === row.platform && r.runtime_version === row.runtime_version && r.id !== row.id && r.pruned_at === null && r.rollback_to_embedded === 0)
-        .map(toCandidate)
-        .find((c) => c.launchAsset !== null && c.launchAsset.hash !== liveHash && c.createdAt <= live.createdAt) ?? null;
-      out.push({ platform: row.platform, runtimeVersion: row.runtime_version, target });
+      if (seen.has(row.platform) || (!platform && row.group_id !== results[0]!.group_id)) continue;
+      seen.add(row.platform);
+      const base = { platform: row.platform, runtimeVersion: row.runtime_version };
+      const hash = (r: UpdateRow) => toCandidate(r).launchAsset?.hash ?? null;
+      const restores = (r: (typeof results)[number]) => r.restored_group_id !== null && r.rollout_percent === 100;
+      if (row.rollback_to_embedded === 1 || restores(row)) {
+        out.push({ ...base, target: null, reason: "already-rolled-back" });
+        continue;
+      }
+      const history = results.filter((r) => r.platform === row.platform && r.runtime_version === row.runtime_version);
+      let found: RollbackTarget = { ...base, target: null, reason: "no-earlier-bundle" };
+      for (let i = 1; i < history.length; i++) {
+        const earlier = history[i]!;
+        if (earlier.paused === 1) continue;
+        // Devices were on their built-in code before this release: that is the state to go back to.
+        if (earlier.rollback_to_embedded === 1) break;
+        if (earlier.pruned_at === null && hash(earlier) !== hash(row)) {
+          found = { ...base, target: toCandidate(earlier), reason: null };
+          break;
+        }
+        if (restores(earlier)) {
+          const source = history.findIndex((r) => r.group_id === earlier.restored_group_id);
+          if (source < 0) break;
+          i = Math.max(i, source);
+        }
+      }
+      out.push(found);
     }
     return out;
   }
@@ -519,11 +565,13 @@ export class Store {
     const ninety = ago(90 * DAY);
     // Unpublished groups are failed or refused publishes: remove them after a day.
     const stale = await this.db.prepare("SELECT id FROM update_groups WHERE published_at IS NULL AND created_at < ?").bind(ago(DAY)).all<{ id: string }>();
-    for (const { id } of stale.results) {
-      await this.db.batch([
-        this.db.prepare("DELETE FROM updates WHERE group_id = ?").bind(id),
-        this.db.prepare("DELETE FROM update_groups WHERE id = ?").bind(id),
-      ]);
+    if (stale.results.length) {
+      await this.db.batch(
+        stale.results.flatMap(({ id }) => [
+          this.db.prepare("DELETE FROM updates WHERE group_id = ?").bind(id),
+          this.db.prepare("DELETE FROM update_groups WHERE id = ?").bind(id),
+        ]),
+      );
     }
     const pruned = await this.db
       .prepare(`UPDATE updates SET pruned_at = ?3 WHERE pruned_at IS NULL AND id NOT IN (SELECT id FROM (${keptSql}))`)
@@ -554,11 +602,13 @@ export class Store {
     };
   }
 
-  async deleteAssets(hashes: string[]): Promise<void> {
-    for (let i = 0; i < hashes.length; i += 90) {
-      const chunk = hashes.slice(i, i + 90);
-      await this.db.prepare(`DELETE FROM assets WHERE hash IN (${chunk.map(() => "?").join(",")})`).bind(...chunk).run();
-    }
+  /**
+   * Forgets unreferenced assets and returns those whose files can go. A publish may have reused
+   * one since collectGarbage listed it (that touches it): it is kept.
+   */
+  async forgetAssets(hashes: string[]): Promise<string[]> {
+    const before = ago(DAY);
+    return [...(await this.inChunks(hashes, (marks, chunk) => this.db.prepare(`DELETE FROM assets WHERE touched_at < ? AND hash IN (${marks}) RETURNING hash`).bind(before, ...chunk)))];
   }
 }
 

@@ -4,7 +4,7 @@ CLI and Expo helper for [flare-ota](https://github.com/Merlin1337/flare-ota), se
 updates for Expo on Cloudflare.
 
 ```sh
-npm i -D flare-ota
+npm i flare-ota
 export FLARE_OTA_URL=https://ota.example.com FLARE_OTA_TOKEN=fota_…
 npx flare-ota init --channel production
 npx flare-ota doctor

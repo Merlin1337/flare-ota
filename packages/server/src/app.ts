@@ -87,11 +87,15 @@ export function createApp() {
     const store = c.get("store");
     const branch = await store.channelBranch(request.channel);
     let decision: Decision | null = null;
+    // expo-updates ignores an update whose branchName differs from this filter: a preview of
+    // another branch must announce that branch.
+    let filterBranch = branch;
     if (request.previewToken && c.env.PREVIEW_SECRET) {
       const payload = await verifyPreview(c.env.PREVIEW_SECRET, request.previewToken);
       if (payload && (await store.previewActive(payload.n, payload.g))) {
         const update = await store.groupUpdate(payload.g, request.platform, request.runtimeVersion);
         if (update) {
+          filterBranch = update.branch;
           decision =
             update.id === request.currentUpdateId ? { type: "none", reason: "already-current" }
             : update.rollbackToEmbedded ? { type: "rollBackToEmbedded", update }
@@ -108,7 +112,7 @@ export function createApp() {
       origin: new URL(c.req.url).origin,
       signer: c.env.SIGNING_KEY ? signerFromPem(c.env.SIGNING_KEY) : null,
       expectSignature: request.expectSignature,
-      branch,
+      branch: filterBranch,
     });
     const cf = (c.req.raw as Request & { cf?: { country?: string } }).cf;
     const finalDecision = decision;

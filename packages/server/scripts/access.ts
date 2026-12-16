@@ -13,8 +13,8 @@ step("Zero Trust organization");
 let org: { auth_domain?: string };
 try {
   org = await cfJson(["zero-trust", "organization", "get"]);
-} catch {
-  throw new Error("Zero Trust is not enabled on this account. Open https://one.dash.cloudflare.com, pick a team name (the Free plan covers 50 users), then rerun.");
+} catch (error) {
+  throw new Error(`Zero Trust is not enabled on this account. Open https://one.dash.cloudflare.com, pick a team name (the Free plan covers 50 users), then rerun. (${(error as Error).message})`);
 }
 if (!org.auth_domain) throw new Error("Could not read the Zero Trust team domain.");
 

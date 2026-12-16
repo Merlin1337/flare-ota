@@ -33,7 +33,8 @@ class Statement implements D1PreparedStatement {
     return { results: this.db.prepare(this.sql).all(...this.values()) as T[], meta: {} };
   }
   async run(): Promise<D1Result<unknown>> {
-    if (/\bRETURNING\b/i.test(this.sql)) return this.all();
+    // Like D1, run() and batch() return the rows of SELECT and RETURNING statements.
+    if (/^\s*SELECT\b|\bRETURNING\b/i.test(this.sql)) return this.all();
     const info = this.db.prepare(this.sql).run(...this.values());
     return { results: [], meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) } };
   }

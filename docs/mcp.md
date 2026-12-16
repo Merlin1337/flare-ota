@@ -49,6 +49,6 @@ publishes the app from a local directory (the remote server never reads files):
 | `promote_group` | admin | Copy a group to another branch |
 | `set_channel` | admin | Point a channel at a branch |
 | `create_preview_link` | admin | Signed deep link for one device |
-| `publish_update` | publish | stdio only: export and publish from a local project |
+| `publish_update` | publish | stdio only: export and publish from a local project (`profile` reuses an eas.json profile's env) |
 
 Every action is recorded in the audit log with the token's name.

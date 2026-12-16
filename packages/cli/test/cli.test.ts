@@ -7,10 +7,14 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { harness, manifestHeaders, parseMultipart, verifySignature, type Harness } from "../../server/test/support.ts";
 import { Client } from "../src/api.ts";
+import { appScheme, connectApp, isExpoApp } from "../src/connect.ts";
 import { signedPart } from "../src/doctor.ts";
 import { init } from "../src/init.ts";
+import { mcpHandler } from "../src/mcp.ts";
 import { publishUpdate, readExport } from "../src/publish.ts";
 import { terminalQr } from "../src/qr.ts";
+import { reach } from "../src/reach.ts";
+import { missingPermissions } from "../src/setup.ts";
 import { recorder } from "../src/ui.ts";
 
 let h: Harness;
@@ -270,5 +274,111 @@ describe("init and preview helpers", () => {
     expect(isPreviewUrl("myapp://flare-ota/preview")).toBe(false);
     expect(isPreviewUrl("myapp://settings")).toBe(false);
     expect(isPreviewUrl(null)).toBe(false);
+  });
+});
+
+describe("reach", () => {
+  const runtimes = [
+    { platform: "ios" as const, runtimeVersion: "old-store-build", devices: 391 },
+    { platform: "ios" as const, runtimeVersion: "older", devices: 3 },
+    { platform: "android" as const, runtimeVersion: "current", devices: 90 },
+  ];
+  it("warns only when the platform has devices and none on this runtime", () => {
+    expect(reach({ runtimes }, "android", "current")).toEqual({ devices: 90, warning: null });
+    expect(reach({ runtimes: [] }, "ios", "current")).toEqual({ devices: 0, warning: null });
+    const missed = reach({ runtimes }, "ios", "current");
+    expect(missed.devices).toBe(0);
+    expect(missed.warning).toMatch(/394 seen in 30 days.*mostly old-stor.*new store build/);
+  });
+});
+
+describe("stdio MCP", () => {
+  const tools = {
+    expoConfig: async () => ({ name: "mcp", updates: { url: `${base}/manifest` } }),
+    exportBundles: async (_cwd: string, _platforms: unknown, out: string) => fakeExport(out, "console.log('mcp')"),
+    runtimeVersion: async () => "rt-after-native-change",
+    gitCommit: async () => undefined,
+  };
+  const names = async (token: string) => {
+    const response = await mcpHandler(new Client({ server: base, token }))({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    return (response!.result.tools as { name: string }[]).map((t) => t.name);
+  };
+  const call = async (args: unknown) =>
+    (await mcpHandler(new Client({ server: base, token: await h.token("publish", "mcp") }), tools)({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "publish_update", arguments: args } }))!.result;
+
+  it("offers publish_update only to tokens that can publish", async () => {
+    expect(await names(await h.token("read", "mcp-read"))).not.toContain("publish_update");
+    expect(await names(await h.token("publish", "mcp-publish"))).toContain("publish_update");
+  });
+
+  it("reports a refused token instead of an almost empty tool list", async () => {
+    const response = await mcpHandler(new Client({ server: base, token: "fota_wrong" }))({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    expect(response!.result).toBeUndefined();
+    expect(response!.error.message).toMatch(/401.*FLARE_OTA_TOKEN/);
+  });
+
+  it("rejects missing arguments before doing anything", async () => {
+    const result = await call({ branch: "staging", message: "x" });
+    expect(result).toMatchObject({ isError: true });
+    expect(result.content[0].text).toBe("projectDir is required.");
+  });
+
+  it("publishes with an eas.json profile and passes the warnings on", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "flare-mcp-"));
+    await writeFile(join(dir, ".env"), "EXPO_PUBLIC_API_URL=http://localhost:3000\n");
+    await writeFile(join(dir, "eas.json"), JSON.stringify({ build: { production: { env: { EXPO_PUBLIC_API_URL: "https://api.example.com" } } } }));
+    // One device in the field, on the runtime of the last store build.
+    const at = new Date().toISOString();
+    h.db.raw.prepare("INSERT INTO devices (client_id, platform, runtime_version, channel, first_seen_at, last_seen_at) VALUES (?, 'ios', 'rt-store', 'production', ?, ?)").run(crypto.randomUUID(), at, at);
+    const args = { projectDir: dir, branch: "production", message: "from an agent", platform: "ios" };
+    expect((await call(args)).content[0].text).toMatch(/EXPO_PUBLIC_API_URL=http:\/\/localhost:3000/);
+    const result = await call({ ...args, profile: "production" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toMatch(/No ios device runs runtime/);
+    expect(JSON.parse(result.content[0].text.split("\n\n").at(-1)).warnings.some((w: string) => w.includes("new store build"))).toBe(true);
+  });
+});
+
+describe("setup from an Expo app", () => {
+  const server = "https://ota.acme.dev";
+  const app = async (expo: Record<string, unknown> = {}) => {
+    const dir = await mkdtemp(join(tmpdir(), "flare-connect-"));
+    await writeFile(join(dir, "package.json"), JSON.stringify({ dependencies: { expo: "58" } }));
+    await writeFile(join(dir, "app.json"), JSON.stringify({ expo: { name: "Shop", ...expo } }));
+    const certificate = join(await mkdtemp(join(tmpdir(), "flare-cert-")), "certificate.pem");
+    await writeFile(certificate, "CERT");
+    const readConfig = async () => JSON.parse(await readFile(join(dir, "app.json"), "utf8")).expo;
+    return { dir, certificate, readConfig };
+  };
+
+  it("copies the certificate, writes the settings and says what is left", async () => {
+    const { dir, certificate, readConfig } = await app({ scheme: ["shop", "other"] });
+    expect(isExpoApp(dir)).toBe(true);
+    expect(isExpoApp(tmpdir())).toBe(false);
+    expect(await appScheme(dir, readConfig)).toBe("shop");
+    const { connected, notes } = await connectApp({ projectDir: dir, server, certificate, readConfig });
+    expect(connected).toBe(true);
+    expect(await readFile(join(dir, "certs/certificate.pem"), "utf8")).toBe("CERT");
+    expect((await readConfig()).updates).toMatchObject({ url: `${server}/manifest`, requestHeaders: { "expo-channel-name": "production" } });
+    expect(notes.join("\n")).toMatch(/npm i flare-ota[^]*npx expo install expo-updates[^]*new binary/);
+    expect((await connectApp({ projectDir: dir, server, certificate, readConfig })).connected).toBe(true);
+  });
+
+  it("never repoints an app or replaces its certificate", async () => {
+    const other = await app({ updates: { url: "https://u.expo.dev/123" } });
+    const before = await readFile(join(other.dir, "app.json"), "utf8");
+    expect((await connectApp({ projectDir: other.dir, server, ...other })).connected).toBe(false);
+    expect(await readFile(join(other.dir, "app.json"), "utf8")).toBe(before);
+
+    const shipped = await app();
+    await mkdir(join(shipped.dir, "certs"));
+    await writeFile(join(shipped.dir, "certs/certificate.pem"), "SHIPPED");
+    expect((await connectApp({ projectDir: shipped.dir, server, ...shipped })).connected).toBe(false);
+    expect(await readFile(join(shipped.dir, "certs/certificate.pem"), "utf8")).toBe("SHIPPED");
+  });
+
+  it("asks for a new login only when a permission is really missing", () => {
+    expect(missingPermissions(["workers_scripts:write", "workers_routes:write", "d1:write", "workers:write", "access:write", "dns_records:edit", "zone-waf.write"])).toEqual([]);
+    expect(missingPermissions(["workers-scripts.write", "workers-routes.write", "d1.write", "workers-r2.write", "dns.read", "zone-waf.write"])).toEqual(["Access"]);
   });
 });

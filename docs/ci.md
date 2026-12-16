@@ -26,6 +26,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       BRANCH: ${{ inputs.branch || 'staging' }}
+      # Through env, never inline in `run`: a commit message is untrusted text the shell would execute.
+      MESSAGE: ${{ inputs.message || github.event.head_commit.message }}
+      ROLLOUT: ${{ inputs.rollout || '100' }}
       OTA_STAGE: ${{ inputs.branch || 'staging' }}          # if you use the app.config.ts pattern
       FLARE_OTA_URL: https://ota.example.com
       FLARE_OTA_TOKEN: ${{ secrets.FLARE_OTA_TOKEN }}
@@ -37,8 +40,7 @@ jobs:
       - run: npm ci
       - run: >
           npx flare-ota publish --branch "$BRANCH"
-          --message "${{ inputs.message || github.event.head_commit.message }}"
-          --rollout "${{ inputs.rollout || '100' }}" --json
+          --message "$MESSAGE" --rollout "$ROLLOUT" --json
 ```
 
 Pushes go to staging; production is a manual run. The fingerprint computed on Linux matches the
@@ -50,14 +52,21 @@ one built on macOS, so CI targets the same devices as your store builds.
 pnpm server:deploy-token --stage production   # scoped, cannot mint tokens
 ```
 
-Store the printed value as `CLOUDFLARE_API_TOKEN`, plus `CLOUDFLARE_ACCOUNT_ID`,
+On macOS the token goes to your login keychain (`--print` shows it instead); elsewhere it is printed
+once. Store it as `CLOUDFLARE_API_TOKEN`, plus `CLOUDFLARE_ACCOUNT_ID`,
 `FLARE_OTA_SIGNING_KEY` and `FLARE_OTA_PREVIEW_SECRET` as secrets, and the non-secret settings
 from `.env.production` as variables:
 
 ```yaml
+- uses: actions/checkout@v4
+  with: { repository: Merlin1337/flare-ota, ref: v0.1.6 }   # the version you run
+- uses: pnpm/action-setup@v4
+- uses: actions/setup-node@v4
+  with: { node-version: 24 }
 - run: pnpm install --frozen-lockfile
 - run: pnpm server:deploy --stage production
   env:
+    FLARE_OTA_NAME: ${{ vars.FLARE_OTA_NAME }}               # only if you used --app
     CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     FLARE_OTA_SIGNING_KEY: ${{ secrets.FLARE_OTA_SIGNING_KEY }}

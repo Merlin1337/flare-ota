@@ -26,7 +26,7 @@ App setup
   doctor                                                          Check app config, server, token and signing
 
 Releases
-  publish --branch <b> --message <m> [--platform ios|android] [--rollout <1-100>] [--profile <eas profile>] [--skip-checks] [--allow-local] [--no-patches]
+  publish --branch <b> --message <m> [--platform ios|android] [--rollout <1-100>] [--profile <eas profile>] [--skip-checks] [--allow-local] [--no-patches] [--no-sourcemaps]
   builds [add [<.ipa|.apk|.aab|link>] [--platform p]]             Register an app build, so new installs get a patch too
   groups [--branch <b>] [--limit n]                               List published update groups
   rollout <groupId> <percent>                                     Raise a rollout (it only goes up)
@@ -70,6 +70,7 @@ const { values: flags, positionals } = parseArgs({
     "skip-checks": { type: "boolean" },
     "allow-local": { type: "boolean" },
     "no-patches": { type: "boolean" },
+    "no-sourcemaps": { type: "boolean" },
     profile: { type: "string" },
     "runtime-version": { type: "string" },
     stage: { type: "string" },
@@ -192,6 +193,7 @@ async function main() {
         ...(flags.profile ? { profile: flags.profile } : {}),
         allowLocal: Boolean(flags["allow-local"]),
         patches: !flags["no-patches"],
+        sourcemaps: !flags["no-sourcemaps"],
         ...(json ? {} : { reporter: ui }),
       });
       out(result, () => published(result, (performance.now() - started) / 1000));

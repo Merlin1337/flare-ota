@@ -106,6 +106,11 @@ IPs on production. Do not reach for `--allow-local`: set the production values i
 `publish` also uploads patches so devices download only the difference (`patches` in `--json`: `size`
 instead of `bundleSize`). `none` is normal for a first publish on a runtime; it never blocks a publish.
 
+With Sentry or PostHog error tracking, `publish` sends the update's source maps to it (`sourcemaps` in
+`--json`). A warning "will show this update's errors minified" names the missing piece (Metro plugin,
+uploader or credentials); the update is published anyway. Setup: `docs/expo-app.md`, "Readable errors".
+Credentials go in the shell, a CI secret or `.env.local`: the user puts them there, never ask for them in chat.
+
 After each store build (Expo SDK 58+), run `npx flare-ota builds add [<.ipa|.apk|.aab|EAS link>]` once with
 a publish token: the first update after an install is then a patch too. Without a path it takes the
 newest local build of each platform. It changes nothing on devices, so no confirmation is needed. With

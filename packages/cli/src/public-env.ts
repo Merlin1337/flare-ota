@@ -27,9 +27,9 @@ interface EasProfile {
 /** Expo's production load order: the first file that defines a key wins. */
 const DOTENV_FILES = [".env.production.local", ".env.local", ".env.production", ".env"];
 
-async function dotenv(projectDir: string): Promise<Record<string, string>> {
+export async function dotenv(projectDir: string, more: string[] = []): Promise<Record<string, string>> {
   const merged: Record<string, string> = {};
-  for (const file of DOTENV_FILES) {
+  for (const file of [...DOTENV_FILES, ...more]) {
     const path = join(projectDir, file);
     if (!existsSync(path)) continue;
     const parsed = parseEnv(await readFile(path, "utf8"));

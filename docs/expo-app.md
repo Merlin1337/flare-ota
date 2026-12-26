@@ -80,6 +80,26 @@ EXPO_PUBLIC_API_URL=https://api.example.com npx flare-ota publish --branch produ
 npx flare-ota publish --branch production --profile production -m "…"
 ```
 
+## Readable errors in Sentry or PostHog
+
+An update is one minified bundle, so your error tracker shows `index.bundle:1:284113` unless it has
+that update's source map. `publish` sends it for you, with the tracker's own uploader, before the
+update goes live. The maps never go to your flare-ota server.
+
+| | Sentry | PostHog |
+| --- | --- | --- |
+| `metro.config.js` | `getSentryExpoConfig` from `@sentry/react-native/metro` | `getPostHogExpoConfig` from `posthog-react-native/metro` |
+| Uploader | comes with `@sentry/react-native` | `npm i -D hog` |
+| Credentials | `SENTRY_AUTH_TOKEN` | `npx hog auth login`, or `HOG_PERSONAL_API_KEY` and `HOG_PROJECT_ID` (EU: also `HOG_HOST=https://eu.posthog.com`) |
+
+`getPostHogExpoConfig(__dirname)` replaces `getDefaultConfig(__dirname)`; wrappers such as
+`withNativeWind` go around it as before. The Metro change is JavaScript only: no new store build.
+Credentials come from the shell, or from the `.env*` files Expo loads (keep them out of git, and never
+prefix them with `EXPO_PUBLIC_`).
+
+A missing piece or a failed upload is a warning that says what to do, and the update is still
+published. An app that only uses PostHog for analytics sees nothing. `--no-sourcemaps` turns it off.
+
 ## Preview links
 
 A preview link makes one device run a given update group, whatever the rollout says. It is a

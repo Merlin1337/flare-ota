@@ -46,6 +46,10 @@ jobs:
 Pushes go to staging; production is a manual run. The fingerprint computed on Linux matches the
 one built on macOS, so CI targets the same devices as your store builds.
 
+If the app reports errors to Sentry or PostHog, add its secret to `env` so `publish` can send the
+[source maps](expo-app.md#readable-errors-in-sentry-or-posthog): `SENTRY_AUTH_TOKEN`, or
+`HOG_PERSONAL_API_KEY` and `HOG_PROJECT_ID`.
+
 ## Register store builds from CI
 
 After a job that makes a store build (Expo SDK 58+), one more step with the same two variables lets
@@ -70,7 +74,7 @@ from `.env.production` as variables:
 
 ```yaml
 - uses: actions/checkout@v4
-  with: { repository: Merlin1337/flare-ota, ref: v0.1.8 }   # the version you run
+  with: { repository: Merlin1337/flare-ota, ref: v0.1.9 }   # the version you run
 - uses: pnpm/action-setup@v4
 - uses: actions/setup-node@v4
   with: { node-version: 24 }

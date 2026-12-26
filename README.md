@@ -124,7 +124,8 @@ npx flare-ota builds add                 # once per store build (SDK 58+): new i
 
 `publish` checks before it builds anything: app config, token scope, which channel serves the branch,
 and that the server's signing key matches the certificate in your app. Then it shows each step, uploads
-only what the server doesn't have, and ends with the reach, the dashboard link and what to run next.
+only what the server doesn't have, sends the source maps to Sentry or PostHog if the app
+uses [one of them for errors](docs/expo-app.md#readable-errors-in-sentry-or-posthog), and ends with the reach, the dashboard link and what to run next.
 
 <p align="center">
   <img src="docs/assets/cli.png" alt="flare-ota publish: checks, export, upload and a summary with the dashboard link and next commands" width="100%">
@@ -164,7 +165,7 @@ the update path in their own account, open code, and costs that track Cloudflare
 | Guide | Covers |
 |---|---|
 | [Quick start](docs/quick-start.md) | Deploy the server, connect an app, publish, roll back |
-| [Expo app integration](docs/expo-app.md) | app.json, certificates, staging builds, preview links, gotchas |
+| [Expo app integration](docs/expo-app.md) | app.json, certificates, staging builds, readable errors in Sentry or PostHog, preview links |
 | [CI](docs/ci.md) | Publish from GitHub Actions; deploy the server with a scoped token |
 | [MCP](docs/mcp.md) | Remote and local MCP, the tool list and scopes |
 | [Costs and limits](docs/costs.md) | Free tier vs Workers Paid, what each request costs |

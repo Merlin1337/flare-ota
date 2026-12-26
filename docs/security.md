@@ -36,6 +36,9 @@
 **Audit log**: every publish, rollout, pause, rollback, promote, channel change, preview link, token
 change, download patch and registered app build, with its actor.
 
+**Source maps**: they contain your source code. `publish` hands them only to the Sentry or PostHog
+uploader the app already uses, never to the flare-ota server, and deletes them with the export.
+
 **Patches**: a patch only changes how many bytes travel. The device rebuilds the bundle, checks it
 against the hash in the signed manifest, and downloads the whole bundle if anything differs.
 

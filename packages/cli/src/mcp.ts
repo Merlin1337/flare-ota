@@ -44,7 +44,7 @@ export function mcpHandler(client: Client, tools?: PublishOptions["tools"]) {
       const platforms: Platform[] = isPlatform(args.platform) ? [args.platform] : ["ios", "android"];
       const rolloutPercent = args.rolloutPercent ?? 100;
       if (typeof rolloutPercent !== "number" || !Number.isInteger(rolloutPercent) || rolloutPercent < 1 || rolloutPercent > 100) throw new Error("rolloutPercent must be an integer from 1 to 100.");
-      const { group, dashboardUrl, devices, patches, warnings } = await publishUpdate(client, {
+      const { group, dashboardUrl, devices, patches, sourcemaps, warnings } = await publishUpdate(client, {
         projectDir: String(args.projectDir),
         branch: String(args.branch),
         message: String(args.message),
@@ -54,7 +54,7 @@ export function mcpHandler(client: Client, tools?: PublishOptions["tools"]) {
         ...(tools ? { tools } : {}),
         reporter: steps,
       });
-      const text = `${steps.lines.join("\n")}\n\n${JSON.stringify({ ...group, dashboardUrl, devices, patches, warnings }, null, 2)}`;
+      const text = `${steps.lines.join("\n")}\n\n${JSON.stringify({ ...group, dashboardUrl, devices, patches, sourcemaps, warnings }, null, 2)}`;
       return { content: [{ type: "text", text }] };
     } catch (error) {
       // A failed step already carries the error; anything else (bad arguments) gets it appended.

@@ -1,6 +1,6 @@
 // The CLI against the real server app (in-memory bindings), over real HTTP on localhost.
 
-import { mkdir, mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import { publishUpdate, readExport } from "../src/publish.ts";
 import { terminalQr } from "../src/qr.ts";
 import { reach } from "../src/reach.ts";
 import { missingPermissions } from "../src/setup.ts";
+import { sourcemapTargets, uploadSourcemaps } from "../src/sourcemaps.ts";
 import { recorder } from "../src/ui.ts";
 
 let h: Harness;
@@ -551,5 +552,102 @@ describe("setup from an Expo app", () => {
   it("asks for a new login only when a permission is really missing", () => {
     expect(missingPermissions(["workers_scripts:write", "workers_routes:write", "d1:write", "workers:write", "access:write", "dns_records:edit", "zone-waf.write"])).toEqual([]);
     expect(missingPermissions(["workers-scripts.write", "workers-routes.write", "d1.write", "workers-r2.write", "dns.read", "zone-waf.write"])).toEqual(["Access"]);
+  });
+});
+
+describe("source maps", () => {
+  const KEY = "phx_secret";
+
+  async function app(options: { deps?: string[]; metro?: string; files?: Record<string, string>; bins?: Record<string, string>; bundle?: string } = {}) {
+    const dir = await mkdtemp(join(tmpdir(), "flare-maps-"));
+    const out = join(dir, "out");
+    await mkdir(join(dir, "node_modules/.bin"), { recursive: true });
+    await fakeExport(out, options.bundle ?? "bundle id-1 sentry-dbid-id-1");
+    await writeFile(join(out, "_expo/static/js/ios/index.hbc.map"), JSON.stringify({ debugId: "id-1" }));
+    await writeFile(join(dir, "package.json"), JSON.stringify({ dependencies: Object.fromEntries((options.deps ?? []).map((dep) => [dep, "1"])) }));
+    if (options.metro) await writeFile(join(dir, "metro.config.js"), options.metro);
+    for (const [name, content] of Object.entries(options.files ?? {})) await writeFile(join(dir, name), content);
+    for (const [name, script] of Object.entries(options.bins ?? {})) {
+      await writeFile(join(dir, "node_modules/.bin", name), `#!/bin/sh\n${script}\n`);
+      await chmod(join(dir, "node_modules/.bin", name), 0o755);
+    }
+    return { dir, out };
+  }
+  const POSTHOG = 'require("posthog-react-native/metro")';
+  const SENTRY = 'require("@sentry/react-native/metro")';
+
+  it("stays silent for an app without an error tracker, or with PostHog only for analytics", async () => {
+    expect(await sourcemapTargets((await app()).dir, {})).toEqual([]);
+    expect(await sourcemapTargets((await app({ deps: ["posthog-react-native"] })).dir, {})).toEqual([]);
+  });
+
+  it("runs each tracker's own uploader on the export, with the credentials of the .env files", async () => {
+    const { dir, out } = await app({
+      deps: ["posthog-react-native", "@sentry/react-native"],
+      metro: POSTHOG + SENTRY,
+      files: { ".env.local": `HOG_PERSONAL_API_KEY=${KEY}\nHOG_PROJECT_ID=7\n`, ".env.sentry-build-plugin": "SENTRY_AUTH_TOKEN=tok\n" },
+      bins: { hog: 'echo "$@ $HOG_PERSONAL_API_KEY $HOG_PROJECT_ID" > hog.log', "sentry-expo-upload-sourcemaps": 'echo "$@ $SENTRY_AUTH_TOKEN" > sentry.log' },
+    });
+    expect(await uploadSourcemaps(dir, out, await sourcemapTargets(dir, {}))).toEqual({ uploaded: ["PostHog", "Sentry"], skipped: [] });
+    expect(await readFile(join(dir, "hog.log"), "utf8")).toBe(`error-tracking upload ${out} --kind hermes ${KEY} 7\n`);
+    expect(await readFile(join(dir, "sentry.log"), "utf8")).toBe(`${out} tok\n`);
+  });
+
+  it("checks each tracker's own mark in the bundle", async () => {
+    const sent = async (bundle: string, metro: string) => {
+      const { dir, out } = await app({ deps: ["posthog-react-native", "@sentry/react-native"], metro, bundle, bins: { hog: "exit 0", "sentry-expo-upload-sourcemaps": "exit 0" } });
+      return (await uploadSourcemaps(dir, out, await sourcemapTargets(dir, { HOG_PERSONAL_API_KEY: KEY, SENTRY_AUTH_TOKEN: "tok" }))).uploaded;
+    };
+    expect(await sent("id-1", POSTHOG)).toEqual(["PostHog"]);
+    expect(await sent("sentry-dbid-id-1", SENTRY)).toEqual(["Sentry"]);
+    expect(await sent("sentry-dbid-id-1", POSTHOG + SENTRY)).toEqual(["PostHog", "Sentry"]);
+    expect(await sent("nothing", POSTHOG + SENTRY)).toEqual([]);
+  });
+
+  it("never sends a key from a file to a host from the shell", async () => {
+    const { dir } = await app({ deps: ["posthog-react-native"], files: { ".env": `HOG_PERSONAL_API_KEY=${KEY}` } });
+    const [target] = await sourcemapTargets(dir, { HOG_HOST: "https://elsewhere.test" });
+    expect(target!.env).toMatchObject({ HOG_PERSONAL_API_KEY: KEY, HOG_HOST: undefined });
+    expect("HOG_HOST" in target!.env).toBe(true);
+  });
+
+  it("says why errors would stay minified: no Metro plugin, no token, a refused upload (secret hidden)", async () => {
+    const plain = await app({ deps: ["@sentry/react-native"], bundle: "bundle", bins: { "sentry-expo-upload-sourcemaps": "touch ran" } });
+    const first = await uploadSourcemaps(plain.dir, plain.out, await sourcemapTargets(plain.dir, { SENTRY_AUTH_TOKEN: "tok" }));
+    expect(first.uploaded).toEqual([]);
+    expect(first.skipped[0]).toMatch(/Sentry .*getSentryExpoConfig/);
+    await expect(readFile(join(plain.dir, "ran"))).rejects.toThrow();
+
+    const noToken = await app({ deps: ["@sentry/react-native"], metro: SENTRY, bins: { "sentry-expo-upload-sourcemaps": "exit 0" } });
+    expect((await uploadSourcemaps(noToken.dir, noToken.out, await sourcemapTargets(noToken.dir, {}))).skipped[0]).toContain("SENTRY_AUTH_TOKEN");
+
+    const refused = await app({ deps: ["posthog-react-native"], metro: POSTHOG, bins: { hog: `echo '{"error":{"message":"key ${KEY} refused","hint":"Run hog auth login."}}' >&2; exit 3` } });
+    expect((await uploadSourcemaps(refused.dir, refused.out, await sourcemapTargets(refused.dir, { HOG_PERSONAL_API_KEY: KEY }))).skipped).toEqual([
+      "PostHog will show this update's errors minified: key *** refused Run hog auth login.",
+    ]);
+  });
+
+  it("publishes even when the upload fails, and never sends a map to the flare-ota server", async () => {
+    const { dir, out } = await app({ deps: ["posthog-react-native"], metro: POSTHOG, bins: { hog: "echo boom failed; exit 1" } });
+    const { files } = await readExport(out, ["ios"]);
+    expect([...files.values()].some((file) => file.path.endsWith(".map"))).toBe(false);
+    let maps: boolean | undefined;
+    const result = await publishUpdate(new Client({ server: base, token: await h.token("publish", "maps") }), {
+      projectDir: dir, branch: "maps", message: "m", platforms: ["ios"], rolloutPercent: 100,
+      tools: {
+        expoConfig: async () => ({ name: "demo", version: "1.2.0", sdkVersion: "58.0.0", updates: { url: `${base}/manifest` } }),
+        exportBundles: async (_cwd, _platforms, outputDir, _env, sourceMaps) => {
+          maps = sourceMaps;
+          await fakeExport(outputDir, "bundle id-1");
+          await writeFile(join(outputDir, "_expo/static/js/ios/index.hbc.map"), JSON.stringify({ debugId: "id-1" }));
+        },
+        runtimeVersion: async () => "rt-maps",
+        gitCommit: async () => undefined,
+      },
+    });
+    expect(maps).toBe(true);
+    expect(result.group.id).toBeTruthy();
+    expect(result.sourcemaps).toEqual([]);
+    expect(result.warnings.join("\n")).toContain("PostHog will show this update's errors minified: boom failed");
   });
 });

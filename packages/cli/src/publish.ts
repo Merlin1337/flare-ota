@@ -10,6 +10,7 @@ import { expoConfig, exportBundles, gitCommit, runtimeVersion } from "./expo.ts"
 import { uploadPatches, type Diff, type PatchReport } from "./patches.ts";
 import { localHost, publicEnv } from "./public-env.ts";
 import { reach } from "./reach.ts";
+import { sourcemapTargets, uploadSourcemaps } from "./sourcemaps.ts";
 import { bytes, c, progressBar, short, silent, type Reporter } from "./ui.ts";
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -88,6 +89,8 @@ export interface PublishOptions {
   reporter?: Reporter;
   /** Upload patches from the bundles devices run (default true). */
   patches?: boolean;
+  /** Send source maps to the app's error tracker, Sentry or PostHog (default true). */
+  sourcemaps?: boolean;
   /** Expo tooling, replaceable in tests. */
   tools?: Partial<ExpoTools>;
 }
@@ -110,6 +113,8 @@ export interface PublishResult {
   uploaded: { files: number; bytes: number; reused: number };
   /** Patches uploaded with this publish: devices on those bundles download `size` instead of `bundleSize`. */
   patches: PatchReport[];
+  /** Error trackers that got this update's source maps. */
+  sourcemaps: string[];
   /** What the reporter warned about, so --json callers see it too. */
   warnings: string[];
 }
@@ -216,13 +221,14 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
     if (!signed) r.warn("The app has no codeSigningCertificate: devices accept updates without checking their signature.");
   }
 
+  const targets = options.sourcemaps === false ? [] : await sourcemapTargets(dir, { ...env.inject, ...process.env });
   const outputDir = await mkdtemp(join(tmpdir(), "flare-ota-export-"));
   try {
     const exported = await r.step(
       "Export",
       async (step) => {
         step.update(`expo export --platform ${options.platforms.join(",")}`);
-        await tools.exportBundles(dir, options.platforms, outputDir, env.inject);
+        await tools.exportBundles(dir, options.platforms, outputDir, env.inject, targets.length > 0);
         const read = await readExport(outputDir, options.platforms);
         // The app icon travels with the publish so the dashboard can show which app this is.
         const appIcon = await iconFile(dir, config);
@@ -317,6 +323,21 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
       }
     }
 
+    // Also before the update goes live: an error that arrives first would stay minified.
+    let sourcemaps: string[] = [];
+    if (targets.length) {
+      const sent = await r.step(
+        "Source maps",
+        async (step) => {
+          step.update(`sending to ${targets.map((t) => t.tracker.name).join(" and ")}`);
+          return uploadSourcemaps(dir, outputDir, targets, env.inject).catch((error: Error) => ({ uploaded: [], skipped: [`Source maps skipped: ${error.message}`] }));
+        },
+        ({ uploaded }) => (uploaded.length ? `sent to ${uploaded.join(" and ")}` : c.dim("not sent")),
+      );
+      sourcemaps = sent.uploaded;
+      for (const why of sent.skipped) r.warn(why);
+    }
+
     const group = await r.step(
       "Publish",
       async () =>
@@ -331,7 +352,7 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
         }),
       (group) => `group ${short(group.id)} ${c.dim(`on ${group.branch}`)}`,
     );
-    return { group, dashboardUrl: me.dashboardUrl ? `${me.dashboardUrl}/groups/${group.id}` : null, devices, uploaded, patches, warnings };
+    return { group, dashboardUrl: me.dashboardUrl ? `${me.dashboardUrl}/groups/${group.id}` : null, devices, uploaded, patches, sourcemaps, warnings };
   } finally {
     await rm(outputDir, { recursive: true, force: true });
   }

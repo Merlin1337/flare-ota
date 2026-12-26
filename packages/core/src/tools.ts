@@ -74,7 +74,7 @@ export const SERVER_TOOLS: ToolDefinition[] = [
 ];
 
 export const LOCAL_TOOLS: ToolDefinition[] = [
-  tool("publish_update", "publish", "Export the Expo app in projectDir and publish it as a new update group. Returns the checks, the devices it can reach per platform and any warning (for example a native change that needs a store build).", {
+  tool("publish_update", "publish", "Export the Expo app in projectDir and publish it as a new update group. Returns the checks, the devices it can reach per platform and any warning (for example a native change that needs a store build). Also sends source maps to Sentry or PostHog when the app uses one for errors.", {
     projectDir: { type: "string", description: "Absolute path of the Expo app." },
     branch,
     message: { type: "string" },

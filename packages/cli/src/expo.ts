@@ -25,8 +25,8 @@ export async function runtimeVersion(cwd: string, platform: Platform): Promise<s
   return parsed.runtimeVersion;
 }
 
-export async function exportBundles(cwd: string, platforms: Platform[], outputDir: string, extraEnv: Record<string, string> = {}): Promise<void> {
-  await run("npx", ["--no-install", "expo", "export", "--output-dir", outputDir, ...platforms.flatMap((p) => ["--platform", p])], {
+export async function exportBundles(cwd: string, platforms: Platform[], outputDir: string, extraEnv: Record<string, string> = {}, sourceMaps = false): Promise<void> {
+  await run("npx", ["--no-install", "expo", "export", "--output-dir", outputDir, ...(sourceMaps ? ["--source-maps"] : []), ...platforms.flatMap((p) => ["--platform", p])], {
     cwd,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, ...extraEnv, NODE_ENV: "production" },

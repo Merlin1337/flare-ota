@@ -16,6 +16,9 @@ npx flare-ota --help
 
 Devices download only what changed since the bundle they run, checked against the signed manifest.
 
+If the app uses Sentry or PostHog error tracking, `publish` also sends it the update's source maps, so
+errors show the real file and line.
+
 For AI agents, `npx flare-ota mcp` is a local MCP server that can also publish (`publish_update`) and
 register app builds (`add_build`); your server has a remote one at `/mcp`.
 

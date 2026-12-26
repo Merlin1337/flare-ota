@@ -50,7 +50,7 @@ local directory, and `add_build`, which registers a store build. Both need a **p
 | `promote_group` | admin | Copy a group to another branch |
 | `set_channel` | admin | Point a channel at a branch |
 | `create_preview_link` | admin | Signed deep link for one device |
-| `publish_update` | publish | stdio only: export and publish from a local project (`profile` reuses an eas.json profile's env) |
+| `publish_update` | publish | stdio only: export and publish from a local project (`profile` reuses an eas.json profile's env), with [source maps](expo-app.md#readable-errors-in-sentry-or-posthog) for Sentry or PostHog |
 | `add_build` | publish | stdio only: register an app build (SDK 58+), so the first update after an install is a patch |
 
 Every action is recorded in the audit log with the token's name.

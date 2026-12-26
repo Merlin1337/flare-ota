@@ -81,6 +81,7 @@ Setup run from the app's folder already did steps 2 and 3, except with a dynamic
    If the app has an `ios/`/`android/` folder (`init` warns about it), run `npx expo prebuild --clean`
    first or the build keeps the old URL/certificate.
 6. `npx flare-ota doctor` must pass (it verifies the server's signature against the certificate).
+7. Once that build exists (SDK 58+), register it: `npx flare-ota builds add` (see below).
 
 ## Everyday operations
 
@@ -95,6 +96,7 @@ npx flare-ota pause <groupId>                                 # stop new devices
 npx flare-ota rollback --branch production [--to embedded]    # incident
 npx flare-ota promote <groupId> --branch production
 npx flare-ota preview <groupId> --ttl 60                      # QR for one device
+npx flare-ota builds add [<build>]                            # once per store build: first update as a patch
 ```
 
 `publish` lists the `EXPO_PUBLIC_*` values the export will inline and refuses localhost or private
@@ -103,6 +105,11 @@ IPs on production. Do not reach for `--allow-local`: set the production values i
 
 `publish` also uploads patches so devices download only the difference (`patches` in `--json`: `size`
 instead of `bundleSize`). `none` is normal for a first publish on a runtime; it never blocks a publish.
+
+After each store build (Expo SDK 58+), run `npx flare-ota builds add [<.ipa|.apk|.aab|EAS link>]` once with
+a publish token: the first update after an install is then a patch too. Without a path it takes the
+newest local build of each platform. It changes nothing on devices, so no confirmation is needed. With
+EAS Build, offer the `eas-build-on-success` hook from `docs/quick-start.md`.
 
 A native change (new native module, permissions, `app.json` fields, even an Android-only one for
 iOS) changes the fingerprint: an OTA cannot deliver it. `doctor` (`ios reach` / `android reach`) and
@@ -123,7 +130,7 @@ Reading `metrics`: an update downloads on one launch and applies on the next. `s
   manual dispatch. Use `gh secret set NAME --repo … < <(…)` piping from the keychain so the value
   never appears in argv or output.
 - MCP: `claude mcp add --transport http flare-ota https://<updates-host>/mcp --header "Authorization: Bearer $FLARE_OTA_TOKEN"`
-  with a `read` token by default; `npx flare-ota mcp` locally adds `publish_update`.
+  with a `read` token by default; `npx flare-ota mcp` locally adds `publish_update` and `add_build` (both need a `publish` token).
 
 ## When something fails
 

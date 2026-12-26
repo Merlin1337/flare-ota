@@ -3,7 +3,7 @@
 
 import { patchKey, patchedSize } from "./patches.ts";
 import {
-  ASSET_HASH, NAME, PREVIEW_MAX_TTL_MINUTES, RUNTIME_VERSION, SCOPES, isPlatform, previewDeepLink, randomToken, signPreview,
+  ASSET_HASH, NAME, PREVIEW_MAX_TTL_MINUTES, RUNTIME_VERSION, SCOPES, UUID, isPlatform, previewDeepLink, randomToken, signPreview,
   type AssetRef, type GroupSummary, type Platform, type PlatformUpdateInput, type PublishInput, type Scope,
 } from "@flare-ota/core";
 import { hashToken, TOKEN_PREFIX } from "./auth.ts";
@@ -217,13 +217,36 @@ export class Services {
     return { size: patch.length, saved: targetSize - patch.length };
   }
 
+  /**
+   * Remembers which bundle an app build carries, so devices that still run it can get a patch.
+   * Returns the bundles they are offered now: the CLI uploads those patches right away.
+   */
+  async addBuild(body: Record<string, unknown>, actor: string): Promise<{ id: string; targets: string[] }> {
+    const { platform } = body;
+    const text = (key: string) => (typeof body[key] === "string" ? (body[key] as string) : "");
+    const id = text("id").toLowerCase();
+    const runtimeVersion = text("runtimeVersion");
+    const launchHash = text("launchHash");
+    const appVersion = text("appVersion").slice(0, 40) || null;
+    if (!UUID.test(id)) throw new Invalid("id must be the build's embedded update id (a UUID).");
+    if (!isPlatform(platform)) throw new Invalid("platform must be ios or android.");
+    if (!RUNTIME_VERSION.test(runtimeVersion)) throw new Invalid("Invalid runtimeVersion.");
+    if (!ASSET_HASH.test(launchHash)) throw new Invalid("Invalid launchHash.");
+    if (!(await this.store.assetSizes([launchHash])).has(launchHash)) throw new Invalid("Upload the build's bundle before registering it.");
+    await this.store.recordBuild({ id, platform, runtimeVersion, launchHash, appVersion });
+    await this.store.audit(actor, "add-build", id, { platform, runtimeVersion, appVersion });
+    return { id, targets: await this.store.liveBundles(platform, runtimeVersion, launchHash) };
+  }
+
   async collectGarbage(actor: string) {
     const result = await this.store.collectGarbage();
     const forgotten = result.hashes.length ? await this.store.forgetAssets(result.hashes) : [];
     if (forgotten.length) await this.env.BUCKET.delete(forgotten.map((hash) => `assets/${hash}`));
     // A patch is useless without both of its bundles.
     const patches = forgotten.length ? await this.store.forgetPatches(forgotten) : [];
-    if (patches.length) await this.env.BUCKET.delete(patches.map((patch) => patchKey(patch.baseHash, patch.targetHash)));
+    const files = patches.map((patch) => patchKey(patch.baseHash, patch.targetHash));
+    // R2 deletes at most 1000 keys per call, and a bundle can have many patches.
+    for (let i = 0; i < files.length; i += 1000) await this.env.BUCKET.delete(files.slice(i, i + 1000));
     const summary = { assets: forgotten.length, patches: patches.length, prunedUpdates: result.prunedUpdates, staleGroups: result.staleGroups, devices: result.devices };
     if (summary.assets || summary.prunedUpdates || summary.staleGroups || summary.devices) await this.store.audit(actor, "gc", null, summary);
     return summary;

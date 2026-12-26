@@ -33,6 +33,9 @@
 - **Code signing is required.** The server signs every manifest and directive; a device rejects
   anything not signed by the key matching `certs/certificate.pem` (commit that file; it is public).
 
+- **Register each store build** (SDK 58+) with `npx flare-ota builds add`: the first update after an
+  install is then a patch, not a whole bundle. See the [quick start](quick-start.md#new-installs-too).
+
 ## Channels and staging builds
 
 A build listens to one channel; a channel points to a branch. Store builds should listen to

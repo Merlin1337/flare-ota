@@ -1,10 +1,11 @@
 // `flare-ota mcp`: a stdio MCP server for local agents (Claude Code, Cursor…). It forwards every
 // tool to the server's remote /mcp endpoint, so both transports share one contract, and adds
-// `publish_update`, which needs the app's files on this machine.
+// `publish_update` and `add_build`, which need files on this machine.
 
 import { createInterface } from "node:readline";
 import { LOCAL_TOOLS, isPlatform, scopeAllows, type Platform, type Scope } from "@flare-ota/core";
 import type { Client } from "./api.ts";
+import { addBuild } from "./builds.ts";
 import { publishUpdate, type PublishOptions } from "./publish.ts";
 import { recorder } from "./ui.ts";
 
@@ -43,7 +44,7 @@ export function mcpHandler(client: Client, tools?: PublishOptions["tools"]) {
       const platforms: Platform[] = isPlatform(args.platform) ? [args.platform] : ["ios", "android"];
       const rolloutPercent = args.rolloutPercent ?? 100;
       if (typeof rolloutPercent !== "number" || !Number.isInteger(rolloutPercent) || rolloutPercent < 1 || rolloutPercent > 100) throw new Error("rolloutPercent must be an integer from 1 to 100.");
-      const { group, dashboardUrl, devices, warnings } = await publishUpdate(client, {
+      const { group, dashboardUrl, devices, patches, warnings } = await publishUpdate(client, {
         projectDir: String(args.projectDir),
         branch: String(args.branch),
         message: String(args.message),
@@ -53,7 +54,7 @@ export function mcpHandler(client: Client, tools?: PublishOptions["tools"]) {
         ...(tools ? { tools } : {}),
         reporter: steps,
       });
-      const text = `${steps.lines.join("\n")}\n\n${JSON.stringify({ ...group, dashboardUrl, devices, warnings }, null, 2)}`;
+      const text = `${steps.lines.join("\n")}\n\n${JSON.stringify({ ...group, dashboardUrl, devices, patches, warnings }, null, 2)}`;
       return { content: [{ type: "text", text }] };
     } catch (error) {
       // A failed step already carries the error; anything else (bad arguments) gets it appended.
@@ -62,23 +63,36 @@ export function mcpHandler(client: Client, tools?: PublishOptions["tools"]) {
     }
   };
 
+  const registerBuild = async (args: Record<string, unknown>) => {
+    const steps = recorder();
+    try {
+      if (typeof args.build !== "string" || args.build === "") throw new Error("build is required.");
+      const added = await addBuild(client, { source: args.build, reporter: steps });
+      return { content: [{ type: "text", text: `${steps.lines.join("\n")}\n\n${JSON.stringify(added, null, 2)}` }] };
+    } catch (error) {
+      return { content: [{ type: "text", text: steps.lines.join("\n") || (error as Error).message }], isError: true };
+    }
+  };
+  const local: Record<string, (args: Record<string, unknown>) => Promise<Record<string, any>>> = { publish_update: publish, add_build: registerBuild };
+
   return async (message: RpcMessage): Promise<Record<string, any> | null> => {
     if (message.method === "tools/list") {
       const response = await remote(message);
       // A refused token must look like an error, not like a server with a single tool.
       if (!response?.result) return response;
       const { scope } = await client.get<{ scope: Scope }>("/api/v1/whoami");
-      const local = LOCAL_TOOLS.filter((tool) => scopeAllows(scope, tool.scope)).map(({ name, description, inputSchema }) => ({
+      const offered = LOCAL_TOOLS.filter((tool) => scopeAllows(scope, tool.scope)).map(({ name, description, inputSchema }) => ({
         name,
         description,
         inputSchema,
         annotations: { readOnlyHint: false, destructiveHint: true },
       }));
-      return { ...response, result: { ...response.result, tools: [...response.result.tools, ...local] } };
+      return { ...response, result: { ...response.result, tools: [...response.result.tools, ...offered] } };
     }
-    if (message.method === "tools/call" && message.params?.name === "publish_update") {
-      const args = message.params.arguments;
-      return { jsonrpc: "2.0", id: message.id ?? null, result: await publish(isObject(args) ? args : {}) };
+    const run = message.method === "tools/call" && Object.hasOwn(local, message.params?.name) ? local[message.params!.name] : undefined;
+    if (run) {
+      const args = message.params?.arguments;
+      return { jsonrpc: "2.0", id: message.id ?? null, result: await run(isObject(args) ? args : {}) };
     }
     return remote(message);
   };

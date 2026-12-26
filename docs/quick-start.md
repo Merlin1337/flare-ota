@@ -126,14 +126,38 @@ start. The dashboard shows the device moving to the new update.
 ### Devices download the difference
 
 `publish` also uploads a patch from each bundle your devices run now (up to three per platform, and
-the branch's latest). A device that runs one of them downloads the patch instead of the whole
+the branch's latest), plus up to two from your other branches, so a group you promote from staging
+to production has its patches too. A device that runs one of them downloads the patch instead of the whole
 bundle, often a small fraction of it. There is nothing to set up: `expo-updates` supports it from
 SDK 55, on by default from SDK 56 (on SDK 55, set `updates.enableBsdiffPatchSupport` to `true` and
 ship a build).
 
 The device checks the rebuilt bundle against the signed manifest, and downloads the whole bundle
-if there is no patch or if it does not match. The first update after an install is a whole bundle.
-`--no-patches` turns this off for one publish.
+if there is no patch or if it does not match. `--no-patches` turns this off for one publish.
+
+### New installs too
+
+A phone that just installed your app runs the code built into it, which the server has never seen.
+Register each store build once (Expo SDK 58 or later) and the first update after an install is a
+patch as well:
+
+```sh
+npx flare-ota builds add                      # finds the build Xcode, Gradle or `eas build --local` just made
+npx flare-ota builds add ./MyApp.ipa          # or an .apk, .aab, .xcarchive
+npx flare-ota builds add "https://expo.dev/artifacts/eas/….aab"   # or the link EAS gives for it
+npx flare-ota builds                          # the builds the server knows
+```
+
+A publish token is enough. The command reads everything from the build, uploads its bundle, and
+makes the patches to the updates that are live now; later publishes include it by themselves.
+Builds already in the stores work too, if you still have the file.
+
+With EAS Build, let each build register itself: add `FLARE_OTA_URL` and `FLARE_OTA_TOKEN` (a publish
+token) to its environment, and this hook to the app's `package.json`:
+
+```json
+"scripts": { "eas-build-on-success": "npx flare-ota builds add || true" }
+```
 
 ## 4. Roll out, roll back
 

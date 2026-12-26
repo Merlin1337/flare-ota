@@ -1,12 +1,14 @@
 // The CLI against the real server app (in-memory bindings), over real HTTP on localhost.
 
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { harness, manifestHeaders, parseMultipart, verifySignature, type Harness } from "../../server/test/support.ts";
 import { Client } from "../src/api.ts";
+import { addBuild, findBuilds, readBuild } from "../src/builds.ts";
 import { appScheme, connectApp, isExpoApp } from "../src/connect.ts";
 import { applyPatch } from "../src/diff.ts";
 import { signedPart } from "../src/doctor.ts";
@@ -384,6 +386,127 @@ describe("patches on publish", () => {
     const before = process.exitCode;
     await expect(applyPatch(Buffer.from("base"), Buffer.from("not a patch, just text longer than 32 bytes"))).rejects.toThrow();
     expect(process.exitCode).toBe(before);
+  });
+});
+
+describe("app builds", () => {
+  const code = (name: string) => `// ${name}\n${Array.from({ length: 400 }, (_, i) => `f${(i * 7919) % 1009}(${i * i});`).join("")}`;
+
+  /** A zip like the ones Xcode and Gradle write: some entries stored, others deflated. */
+  function zip(files: Record<string, string>): Buffer {
+    const locals: Buffer[] = [];
+    const central: Buffer[] = [];
+    let offset = 0;
+    Object.entries(files).forEach(([name, text], i) => {
+      const method = i % 2 ? 0 : 8;
+      const data = method ? deflateRawSync(text) : Buffer.from(text);
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(method, 8);
+      local.writeUInt16LE(name.length, 26);
+      local.writeUInt16LE(4, 28); // extra field only in the local header, as zipalign does
+      const entry = Buffer.alloc(46);
+      entry.writeUInt32LE(0x02014b50, 0);
+      entry.writeUInt16LE(method, 10);
+      entry.writeUInt32LE(data.length, 20);
+      entry.writeUInt32LE(Buffer.byteLength(text), 24);
+      entry.writeUInt16LE(name.length, 28);
+      entry.writeUInt32LE(offset, 42);
+      const record = Buffer.concat([local, Buffer.from(name), Buffer.alloc(4), data]);
+      locals.push(record);
+      central.push(entry, Buffer.from(name));
+      offset += record.length;
+    });
+    const directory = Buffer.concat(central);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt32LE(directory.length, 12);
+    end.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, directory, end]);
+  }
+
+  const embeddedId = "4C1B7E1A-54B5-4C1C-9C0B-0F2E6A2B7D11";
+  const config = (extra: Record<string, unknown> = {}) => JSON.stringify({ version: "2.1.0", sdkVersion: "58.0.0", runtimeVersion: { policy: "fingerprint" }, updates: { url: `${base}/manifest` }, ...extra });
+  const ipa = (extra: Record<string, unknown> = {}, name = "built in") => ({
+    "Payload/Demo.app/main.jsbundle": code(name),
+    "Payload/Demo.app/EXUpdates.bundle/app.manifest": JSON.stringify({ id: embeddedId, commitTime: 1, assets: [] }),
+    "Payload/Demo.app/EXUpdates.bundle/fingerprint": "rt-builds",
+    "Payload/Demo.app/EXConstants.bundle/app.config": config(extra),
+  });
+  const save = async (name: string, content: Buffer | string) => {
+    const path = join(await mkdtemp(join(tmpdir(), "flare-build-")), name);
+    await writeFile(path, content);
+    return path;
+  };
+
+  it("reads an .ipa, an .apk and an .aab", async () => {
+    expect(await readBuild(await save("app.ipa", zip(ipa())))).toMatchObject({ platform: "ios", id: embeddedId.toLowerCase(), runtimeVersion: "rt-builds", appVersion: "2.1.0", sdk: 58 });
+    for (const [file, prefix] of [["app.apk", ""], ["app.aab", "base/"]] as const) {
+      const files = {
+        [`${prefix}assets/app.config`]: config({ runtimeVersion: { policy: "appVersion" }, android: { version: "2.1.1" } }),
+        [`${prefix}assets/index.android.bundle`]: code("android"),
+        [`${prefix}assets/app.manifest`]: JSON.stringify({ id: embeddedId }),
+      };
+      const build = await readBuild(await save(file, zip(files)));
+      expect(build).toMatchObject({ platform: "android", runtimeVersion: "2.1.1" });
+      expect(build.bundle.toString()).toBe(code("android"));
+    }
+  });
+
+  it("explains what is wrong with a build", async () => {
+    const client = new Client({ server: base, token: "unused" });
+    const add = async (files: Record<string, string>) => addBuild(client, { source: await save("app.ipa", zip(files)) });
+    await expect(readBuild(await save("app.ipa", "not a zip, only some text"))).rejects.toThrow(/not a zip/);
+    await expect(readBuild(await save("app.ipa", zip(ipa()).subarray(0, 300)))).rejects.toThrow(/not a zip/);
+    await expect(add({ "Payload/Demo.app/Info.plist": "" })).rejects.toThrow(/No JavaScript bundle/);
+    await expect(add({ "Payload/Demo.app/main.jsbundle": "x" })).rejects.toThrow(/without expo-updates/);
+    await expect(add(ipa({ sdkVersion: "57.0.0" }))).rejects.toThrow(/from SDK 58/);
+    await expect(add(ipa({ updates: { url: "https://u.expo.dev/x" } }))).rejects.toThrow(/gets its updates from https:\/\/u.expo.dev/);
+  });
+
+  it("finds the newest build of each platform where the tools leave them", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "flare-builds-"));
+    const place = async (path: string, at: number) => {
+      await mkdir(join(dir, path, ".."), { recursive: true });
+      await writeFile(join(dir, path), "");
+      await utimes(join(dir, path), at, at);
+      return join(dir, path);
+    };
+    expect(await findBuilds(dir)).toEqual([]);
+    const local = await place("build-1735000000000.ipa", 200);
+    await place("ios/build/Demo.ipa", 100);
+    await place("android/app/build/outputs/apk/release/app-release.apk", 100);
+    const aab = await place("android/app/build/outputs/bundle/release/app-release.aab", 300);
+    await place("notes.apk", 900);
+    expect((await findBuilds(dir)).sort()).toEqual([aab, local].sort());
+  });
+
+  it("gives the first update after an install a patch, for live and later releases", async () => {
+    const client = new Client({ server: base, token: await h.token("publish", "builds") });
+    const release = (name: string) =>
+      publishUpdate(client, {
+        projectDir: ".", branch: "production", message: name, platforms: ["ios"], rolloutPercent: 100, checks: false,
+        tools: {
+          expoConfig: async () => ({ name: "Demo", sdkVersion: "58.0.0", updates: { url: `${base}/manifest` } }),
+          exportBundles: async (_dir: string, _platforms: string[], outputDir: string) => fakeExport(outputDir, code(name)),
+          runtimeVersion: async () => "rt-builds",
+          gitCommit: async () => null,
+        } as never,
+      });
+    await release("first");
+    const source = await save("app.ipa", zip(ipa()));
+    const added = await addBuild(client, { source });
+    expect(added).toMatchObject({ platform: "ios", appVersion: "2.1.0", warnings: [], patches: [{ bundleSize: code("first").length }] });
+    // Safe to run again: the same build, and nothing left to patch.
+    expect((await addBuild(client, { source })).patches).toEqual([]);
+
+    const second = await release("second");
+    expect(second.patches.map((p) => p.builtIn)).toEqual([false, true]);
+    const headers = { ...manifestHeaders({ "expo-runtime-version": "rt-builds" }), "expo-current-update-id": embeddedId.toLowerCase() };
+    const manifest = JSON.parse((await parseMultipart(await h.fetch("/manifest", { headers }))).manifest!.body) as { launchAsset: { url: string } };
+    const patched = await h.fetch(new URL(manifest.launchAsset.url).pathname, { headers: { "a-im": "bsdiff", "expo-current-update-id": embeddedId.toLowerCase() } });
+    expect(patched.status).toBe(226);
+    expect(Buffer.from(await applyPatch(Buffer.from(code("built in")), new Uint8Array(await patched.arrayBuffer()))).toString()).toBe(code("second"));
   });
 });
 

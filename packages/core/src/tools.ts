@@ -82,4 +82,7 @@ export const LOCAL_TOOLS: ToolDefinition[] = [
     profile: { type: "string", description: "eas.json build profile whose env the export also uses (EXPO_PUBLIC_* values), e.g. production." },
     rolloutPercent: { type: "integer", minimum: 1, maximum: 100, default: 100 },
   }, ["projectDir", "branch", "message"]),
+  tool("add_build", "publish", "Register an app build (Expo SDK 58+) so devices that install it download their first update as a patch instead of the whole bundle. Call it once per store build. Everything is read from the build file.", {
+    build: { type: "string", description: "Absolute path of the .ipa, .apk, .aab, .app or .xcarchive, or the https:// link EAS gives for it." },
+  }, ["build"]),
 ];

@@ -4,33 +4,29 @@
 //  - device routes are GET/HEAD only, with bounded header sizes
 //  - /manifest is rate limited per IP (Free plan: one path-only rule, so it applies zone-wide)
 //   pnpm server:waf --stage production
-import { cfJson, env, requireEnv, stageArgs, step, upsertEnvFile, zoneFor } from "./lib.ts";
+import { cfJson, env, requireEnv, stageArgs, step, upsertEnvFile, workerName, zoneFor } from "./lib.ts";
 
 const { stage, envFile } = stageArgs();
 const host = requireEnv("FLARE_OTA_UPDATES_HOST");
 const zone = await zoneFor(host);
-const tag = `flare-ota (${stage})`;
+const tag = `flare-ota ${workerName(stage)}`;
 const H = `http.host eq "${host}"`;
 const p = "http.request.uri.path";
 const header = (name: string, max: number) => `any(len(http.request.headers["${name}"][*])[*] > ${max})`;
 
-const custom = [
-  {
-    description: `${tag}: only update-server paths`,
-    action: "block",
-    expression: `(${H} and not (${p} in {"/manifest" "/health" "/mcp"} or starts_with(${p}, "/assets/") or starts_with(${p}, "/api/v1/")))`,
-  },
-  {
-    description: `${tag}: API and MCP need a bearer token`,
-    action: "block",
-    expression: `(${H} and (${p} eq "/mcp" or starts_with(${p}, "/api/v1/")) and not any(starts_with(http.request.headers["authorization"][*], "Bearer ")))`,
-  },
-  {
-    description: `${tag}: device routes are GET-only with bounded headers`,
-    action: "block",
-    expression: `(${H} and (${p} eq "/manifest" or starts_with(${p}, "/assets/")) and (not http.request.method in {"GET" "HEAD"} or ${header("eas-client-id", 64)} or ${header("expo-runtime-version", 64)} or ${header("expo-channel-name", 64)} or ${header("expo-current-update-id", 64)} or ${header("expo-embedded-update-id", 64)} or ${header("flare-preview", 512)}))`,
-  },
-];
+// One rule per server: the Free plan allows five custom rules on a zone, for every server on it.
+const rule = {
+  description: `${tag}: known paths, bearer token on the API, bounded GET-only device routes`,
+  action: "block",
+  expression: `(${H} and (${[
+    `not (${p} in {"/manifest" "/health" "/mcp"} or starts_with(${p}, "/assets/") or starts_with(${p}, "/api/v1/"))`,
+    `((${p} eq "/mcp" or starts_with(${p}, "/api/v1/")) and not any(starts_with(http.request.headers["authorization"][*], "Bearer ")))`,
+    `((${p} eq "/manifest" or starts_with(${p}, "/assets/")) and (not http.request.method in {"GET" "HEAD"} or ${header("eas-client-id", 64)} or ${header("expo-runtime-version", 64)} or ${header("expo-channel-name", 64)} or ${header("expo-current-update-id", 64)} or ${header("expo-embedded-update-id", 64)} or ${header("flare-preview", 512)}))`,
+  ].join(" or ")}))`,
+};
+/** This server's rules, the three per server written before 0.1.8 included. Never another server's. */
+const mine = (r: Record<string, unknown>) =>
+  String(r.description ?? "").startsWith(`${tag}:`) || (String(r.description ?? "").startsWith("flare-ota (") && String(r.expression ?? "").includes(H));
 const perTenSeconds = Number(env("FLARE_OTA_MANIFEST_RATE") ?? "30");
 const rateLimit = {
   description: "flare-ota: /manifest per-IP rate limit",
@@ -54,10 +50,10 @@ async function existing(phase: string): Promise<Record<string, unknown>[]> {
 }
 
 step(`Firewall rules on ${zone.name} for ${host}`);
-const others = (await existing("http_request_firewall_custom")).filter((r) => !String(r.description ?? "").startsWith(tag));
-await cfJson(["rulesets", "entrypoint", "replace", "http_request_firewall_custom", "-z", zone.id, "--body", JSON.stringify({ rules: [...others.map(clean), ...custom] })]);
+const others = (await existing("http_request_firewall_custom")).filter((r) => !mine(r));
+await cfJson(["rulesets", "entrypoint", "replace", "http_request_firewall_custom", "-z", zone.id, "--body", JSON.stringify({ rules: [...others.map(clean), rule] })]);
 await upsertEnvFile(envFile, { FLARE_OTA_WAF: "on" });
-console.log(`Applied ${custom.length} rules (kept ${others.length} other rules).`);
+console.log(`Applied 1 rule (kept ${others.length} other rules).`);
 
 step("Rate limit on /manifest");
 const limits = await existing("http_ratelimit");

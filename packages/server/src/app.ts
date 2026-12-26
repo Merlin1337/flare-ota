@@ -213,7 +213,9 @@ export function createApp() {
     if (!isPlatform(platform)) throw new Invalid("platform must be ios or android.");
     if (!RUNTIME_VERSION.test(runtimeVersion)) throw new Invalid("Invalid runtimeVersion.");
     if (!ASSET_HASH.test(target)) throw new Invalid("Invalid target hash.");
-    return c.json({ bases: await c.get("store").patchBases(branch, platform, runtimeVersion, target) });
+    const store = c.get("store");
+    const [bases, unknownBuildDevices] = await Promise.all([store.patchBases(branch, platform, runtimeVersion, target), store.unknownBuildDevices(platform, runtimeVersion)]);
+    return c.json({ bases, unknownBuildDevices });
   });
 
   api.put("/patches/:base/:target", async (c) => {
@@ -225,6 +227,16 @@ export function createApp() {
     const body = new Uint8Array(await c.req.arrayBuffer());
     if (body.length > MAX_PATCH_BYTES) throw new Invalid("Patch too large.");
     return c.json(await c.get("services").addPatch(base, target, body, principal.actor), 201);
+  });
+
+  api.get("/builds", async (c) => {
+    requireScope(c, "read");
+    return c.json(await c.get("store").listBuilds());
+  });
+
+  api.post("/builds", async (c) => {
+    const principal = requireScope(c, "publish");
+    return c.json(await c.get("services").addBuild(await jsonBody(c), principal.actor), 201);
   });
 
   api.post("/groups", async (c) => {

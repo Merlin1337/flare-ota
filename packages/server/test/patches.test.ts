@@ -118,14 +118,16 @@ describe("bundle patches", () => {
       const response = await h.fetch(`/api/v1/patches/bases?branch=production&platform=ios&runtimeVersion=rt-1&target=${target}`, { headers: bearer(token) });
       return response.ok ? ((await response.json()) as { bases: { hash: string; devices: number; size: number }[] }).bases : response.status;
     };
+    const elsewhere = { hash: staging.hash, size: staging.size, devices: 1 };
     expect(await bases()).toEqual([
       { hash: v1.hash, size: v1.size, devices: 2 },
       { hash: v2.hash, size: v2.size, devices: 1 },
+      elsewhere,
     ]);
     // Already patched, or the target itself: nothing to do.
     await putPatch(v1.hash, next.launchAsset.hash, fakePatch(source("v3").length));
-    expect(await bases()).toEqual([{ hash: v2.hash, size: v2.size, devices: 1 }]);
-    expect(await bases(v2.hash)).toEqual([{ hash: v1.hash, size: v1.size, devices: 2 }]);
+    expect(await bases()).toEqual([{ hash: v2.hash, size: v2.size, devices: 1 }, elsewhere]);
+    expect(await bases(v2.hash)).toEqual([{ hash: v1.hash, size: v1.size, devices: 2 }, elsewhere]);
     expect(await bases(next.launchAsset.hash, await h.token("read"))).toBe(403);
   });
 
@@ -135,6 +137,100 @@ describe("bundle patches", () => {
     const next = await uploadBundle(h, publisher, source("v3"));
     const response = await h.fetch(`/api/v1/patches/bases?branch=production&platform=ios&runtimeVersion=rt-1&target=${next.launchAsset.hash}`, { headers: bearer(publisher) });
     expect(((await response.json()) as { bases: { hash: string }[] }).bases.map((base) => base.hash)).toEqual([v2.hash]);
+  });
+
+  it("has the patch ready when a staging group is promoted to production", async () => {
+    const live = await release("live");
+    const device = { "expo-current-update-id": live.updateId, "eas-client-id": crypto.randomUUID() };
+    await h.fetch("/manifest", { headers: { ...manifestHeaders(), ...device } });
+    const next = await uploadBundle(h, publisher, source("next"));
+    const target = next.launchAsset.hash;
+    const response = await h.fetch(`/api/v1/patches/bases?branch=staging&platform=ios&runtimeVersion=rt-1&target=${target}`, { headers: bearer(publisher) });
+    const { bases } = (await response.json()) as { bases: { hash: string }[] };
+    expect(bases.map((base) => base.hash)).toEqual([live.hash]);
+    for (const base of bases) await putPatch(base.hash, target, fakePatch(source("next").length));
+
+    const group = (await (await publish(h, publisher, { branch: "staging", message: "next", updates: { ios: next } })).json()) as { id: string };
+    const promoted = await h.fetch(`/api/v1/groups/${group.id}/promote`, { method: "POST", headers: { ...bearer(admin), "content-type": "application/json" }, body: JSON.stringify({ branch: "production" }) });
+    expect(promoted.status).toBe(201);
+    expect((await download(target, { "a-im": "bsdiff", ...device })).status).toBe(226);
+  });
+
+  /** A device that still runs the code built into its app. */
+  const installed = (id: string) =>
+    h.db.raw
+      .prepare("INSERT INTO devices (client_id, platform, runtime_version, channel, current_update_id, embedded_update_id, first_seen_at, last_seen_at) VALUES (?, 'ios', 'rt-1', 'production', ?, ?, ?, ?)")
+      .run(crypto.randomUUID(), id, id, new Date().toISOString(), new Date().toISOString());
+
+  const registerBuild = (body: Record<string, unknown>, token = publisher) =>
+    h.fetch("/api/v1/builds", { method: "POST", headers: { ...bearer(token), "content-type": "application/json" }, body: JSON.stringify(body) });
+
+  it("patches the first update of a device that just installed a registered build", async () => {
+    const embedded = await uploadBundle(h, publisher, source("built in"));
+    const launchHash = embedded.launchAsset.hash;
+    const id = crypto.randomUUID();
+    installed(id);
+    const live = await release("live");
+    const staged = await release("staged", "staging");
+    const basesFor = async (target: string) =>
+      (await (await h.fetch(`/api/v1/patches/bases?branch=production&platform=ios&runtimeVersion=rt-1&target=${target}`, { headers: bearer(publisher) })).json()) as {
+        bases: { hash: string; devices: number; builtIn?: boolean }[];
+        unknownBuildDevices: number;
+      };
+    expect((await basesFor(live.hash)).unknownBuildDevices).toBe(1);
+
+    const added = await registerBuild({ id: id.toUpperCase(), platform: "ios", runtimeVersion: "rt-1", launchHash, appVersion: "1.2.0" });
+    expect(added.status).toBe(201);
+    // What devices are offered now, so the CLI can upload those patches at once.
+    expect(((await added.json()) as { targets: string[] }).targets).toEqual([live.hash, staged.hash]);
+    expect((await basesFor(live.hash)).unknownBuildDevices).toBe(0);
+    await putPatch(launchHash, live.hash, fakePatch(live.size));
+    const first = await download(live.hash, { "a-im": "bsdiff", "expo-current-update-id": id });
+    expect(first.status).toBe(226);
+    expect(first.headers.get("expo-base-update-id")).toBe(id);
+    expect((await download(live.hash, { "a-im": "bsdiff", "expo-current-update-id": crypto.randomUUID() })).status).toBe(200);
+
+    // Later publishes start from it too, next to the bundle already live.
+    const next = await uploadBundle(h, publisher, source("next"));
+    const { bases } = await basesFor(next.launchAsset.hash);
+    expect(bases.map((base) => base.hash)).toEqual([live.hash, staged.hash, launchHash]);
+    expect(bases.at(-1)).toMatchObject({ devices: 1, builtIn: true });
+    const list = (await (await h.fetch("/api/v1/builds", { headers: bearer(await h.token("read")) })).json()) as unknown[];
+    expect(list).toMatchObject([{ id, platform: "ios", runtimeVersion: "rt-1", appVersion: "1.2.0", devices: 1 }]);
+  });
+
+  it("offers a build the older update too while the newest is a partial rollout", async () => {
+    const embedded = await uploadBundle(h, publisher, source("built in"));
+    const stable = await release("stable");
+    const canary = await uploadBundle(h, publisher, source("canary"));
+    await publish(h, publisher, { branch: "production", message: "canary", rolloutPercent: 10, updates: { ios: canary } });
+    const build = { id: crypto.randomUUID(), platform: "ios", runtimeVersion: "rt-1", launchHash: embedded.launchAsset.hash };
+    expect(((await (await registerBuild(build)).json()) as { targets: string[] }).targets).toEqual([canary.launchAsset.hash, stable.hash]);
+    expect(((await (await registerBuild({ ...build, runtimeVersion: "rt-2" })).json()) as { targets: string[] }).targets).toEqual([]);
+  });
+
+  it("refuses a build it cannot use", async () => {
+    const { launchAsset } = await uploadBundle(h, publisher, source("built in"));
+    const good = { id: crypto.randomUUID(), platform: "ios", runtimeVersion: "rt-1", launchHash: launchAsset.hash };
+    expect((await registerBuild(good, await h.token("read"))).status).toBe(403);
+    for (const bad of [{ id: "x" }, { platform: "web" }, { runtimeVersion: "" }, { launchHash: "A".repeat(43) }, { launchHash: 1 }]) {
+      expect((await registerBuild({ ...good, ...bad })).status, JSON.stringify(bad)).toBe(400);
+    }
+  });
+
+  it("keeps a build's bundle while devices use it, then forgets both", async () => {
+    const { launchAsset } = await uploadBundle(h, publisher, source("built in"));
+    const id = crypto.randomUUID();
+    await registerBuild({ id, platform: "ios", runtimeVersion: "rt-1", launchHash: launchAsset.hash });
+    installed(id);
+    const gc = () => h.fetch("/api/v1/gc", { method: "POST", headers: { ...bearer(admin), "content-type": "application/json" }, body: "{}" });
+    h.db.raw.exec("UPDATE assets SET touched_at = '2000-01-01T00:00:00.000Z'; UPDATE builds SET created_at = '2000-01-01T00:00:00.000Z'");
+    await gc();
+    expect((await download(launchAsset.hash)).status).toBe(200);
+    h.db.raw.exec("UPDATE devices SET last_seen_at = '2025-01-01T00:00:00.000Z'");
+    await gc();
+    expect((await download(launchAsset.hash)).status).toBe(404);
+    expect(h.db.raw.prepare("SELECT COUNT(*) AS n FROM builds").get()).toEqual({ n: 0 });
   });
 
   it("removes a patch with the bundles it links", async () => {
@@ -150,5 +246,28 @@ describe("bundle patches", () => {
     const check = await h.fetch("/manifest", { headers: manifestHeaders() });
     expect(check.status).toBe(200);
     expect((await download(live.hash)).status).toBe(200);
+  });
+
+  it("keeps the dashboard under D1's 50 queries per request, however long the history", async () => {
+    const local = await harness({ INSECURE_DASHBOARD: "1" });
+    const token = await local.token("publish", "ci");
+    const ios = await uploadBundle(local, token, source("many"));
+    for (let i = 0; i < 60; i++) await publish(local, token, { branch: "production", message: `release ${i}`, updates: { ios } });
+    let queries = 0;
+    const { prepare, batch } = local.db;
+    const count = (statement: ReturnType<typeof prepare>): ReturnType<typeof prepare> => ({
+      bind: (...values) => count(statement.bind(...values)),
+      first: () => (queries++, statement.first()),
+      all: () => (queries++, statement.all()),
+      run: () => statement.run(),
+    });
+    local.env.DB = { prepare: (sql) => count(prepare(sql)), batch: (statements) => (queries++, batch(statements)) };
+    for (const path of ["/audit", "/"]) {
+      queries = 0;
+      const response = await local.fetch(path, { host: "admin.test" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("release 59");
+      expect(queries, path).toBeLessThan(25);
+    }
   });
 });

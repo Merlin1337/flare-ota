@@ -393,14 +393,20 @@ const ACTIONS: Record<string, [string, string]> = {
   "create-token": ["ok", "created a token"],
   "revoke-token": ["back", "revoked a token"],
   gc: ["ok", "collected garbage"],
+  "add-patch": ["pub", "added a download patch"],
+  "add-build": ["pub", "registered an app build"],
 };
 
-function feed(entries: AuditEntry[], groups: Map<string, GroupSummary>): string {
+/** Names of the update groups these entries are about. */
+const targetNames = (store: Store, entries: AuditEntry[]) =>
+  store.groupMessages([...new Set(entries.map((e) => e.target).filter((t): t is string => !!t && /^[0-9a-f-]{36}$/.test(t)))]);
+
+function feed(entries: AuditEntry[], names: Map<string, string>): string {
   if (!entries.length) return `<div class="empty">No activity yet.</div>`;
   return `<div class="feed">${entries
     .map((e) => {
       const [cls, verb] = ACTIONS[e.action] ?? ["", e.action];
-      const target = e.target ? groups.get(e.target)?.message ?? (e.action.includes("token") ? "" : e.target.slice(0, 8)) : "";
+      const target = e.target ? names.get(e.target) ?? (e.action.includes("token") ? "" : e.target.slice(0, 8)) : "";
       const extra = e.action === "rollout" && e.details?.percent ? ` to <b>${esc(e.details.percent)}%</b>` : "";
       return `<div class="ev"><span class="ic ${cls}"><i></i></span><div><p><b>${esc(actorName(e.actor))}</b> ${esc(verb)} ${target ? `<b>${esc(target)}</b>` : ""}${extra}</p><small>${esc(since(e.at))}</small></div></div>`;
     })
@@ -410,7 +416,8 @@ function feed(entries: AuditEntry[], groups: Map<string, GroupSummary>): string 
 // ---- pages ----
 
 async function overviewPage(store: Store, env: Env, actor: string, host: string, branchParam: string | null, query: string | null): Promise<Response> {
-  const [overview, activity, audit, tokens] = await Promise.all([store.overview(), store.activity(), store.auditLog(6), store.listTokens()]);
+  const [overview, activity, audit, tokens] = await Promise.all([store.overview(), store.activity(), store.auditLog(6, { except: "add-patch" }), store.listTokens()]);
+  const names = await targetNames(store, audit);
   const branches = [...new Set(overview.channels.map((c) => c.branch))].sort((x, y) => (x === "production" ? -1 : y === "production" ? 1 : x.localeCompare(y)));
   const branch = branchParam && branches.includes(branchParam) ? branchParam : branches[0] ?? "production";
   const q = (query ?? "").trim().slice(0, 80);
@@ -418,13 +425,6 @@ async function overviewPage(store: Store, env: Env, actor: string, host: string,
   const current = perBranch.find((p) => p.branch === branch) ?? { branch, groups: [], metrics: [] };
   const needle = q.toLowerCase();
   const shown = current.groups.filter((g) => !needle || [g.message, g.id, g.actor, g.gitCommit ?? ""].some((v) => v.toLowerCase().includes(needle)));
-  const allGroups = new Map(perBranch.flatMap((p) => p.groups.map((g) => [g.id, g] as const)));
-  for (const entry of audit) {
-    if (entry.target && /^[0-9a-f-]{36}$/.test(entry.target) && !allGroups.has(entry.target)) {
-      const group = await store.group(entry.target);
-      if (group) allGroups.set(group.id, group);
-    }
-  }
   const rolling = perBranch.flatMap((p) => p.groups).filter((g) => g.kind === "bundle" && g.updates.some((u) => u.rolloutPercent < 100 && !u.paused));
   const prod = perBranch.find((p) => p.branch === "production") ?? perBranch[0];
   const live = prod?.groups.find((g) => g.kind === "bundle" && g.updates.every((u) => u.rolloutPercent === 100 && !u.paused));
@@ -462,7 +462,7 @@ ${published ? publishPanel(branch, env.UPDATES_HOST ?? "") : ""}
 <div class="card"><div class="ch"><h2>Fleet</h2>${help("Installs seen in the last 30 days, by platform and by app build. Each native build has a fingerprint; an update only reaches builds with the same one.")}<span class="grow"></span><small>30 days</small></div><div class="fleet">${donut([{ value: ios, color: "var(--ios)" }, { value: android, color: "var(--android)" }])}
 <div class="legend"><div><span class="sw" style="background:var(--ios)"></span>iOS<b>${num(ios)}</b></div><div><span class="sw" style="background:var(--android)"></span>Android<b>${num(android)}</b></div></div></div>
 <div class="list">${runtimeRows || '<div class="li" style="color:var(--muted)">No device has checked in yet.</div>'}</div></div>
-<div class="card"><div class="ch"><h2>Activity</h2><span class="grow"></span><a class="tag" href="/audit">View all</a></div>${feed(audit, allGroups)}</div>
+<div class="card"><div class="ch"><h2>Activity</h2><span class="grow"></span><a class="tag" href="/audit">View all</a></div>${feed(audit, names)}</div>
 <div class="card"><div class="ch"><h2>Channels</h2>${help("Your app asks for a channel (set at build time). Each channel serves one branch. Most apps never change this.")}</div><div class="list">${overview.channels.map((c) => `<div class="li"><span class="grow" style="font-weight:600">${esc(c.name)}</span><span style="color:var(--muted)">→</span><span class="tag">${esc(c.branch)}</span></div>`).join("")}</div>
 <div class="toolbar"><form method="post" action="/actions/channel"><input name="channel" placeholder="channel" required style="width:100px"><input name="branch" placeholder="branch" required style="width:100px"><button>Point</button></form></div></div>
 </div></div>${await rollbackDialog(store, branch)}`;
@@ -554,11 +554,7 @@ ${group.sourceGroupId ? `<dt>Copied from</dt><dd><a class="mono" href="/groups/$
 
 async function auditPage(store: Store, actor: string, host: string): Promise<Response> {
   const entries = await store.auditLog(200);
-  const names = new Map<string, string>();
-  for (const id of new Set(entries.map((e) => e.target).filter((t): t is string => !!t && /^[0-9a-f-]{36}$/.test(t)))) {
-    const group = await store.group(id);
-    if (group) names.set(id, group.message || id.slice(0, 8));
-  }
+  const names = await targetNames(store, entries);
   const detail = (d: Record<string, unknown> | null) =>
     d ? Object.entries(d).filter(([k]) => k !== "message").map(([k, v]) => `<span class="kv">${esc(k)} <b>${esc(String(v))}</b></span>`).join("") : "";
   const rows = entries

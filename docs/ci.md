@@ -46,6 +46,17 @@ jobs:
 Pushes go to staging; production is a manual run. The fingerprint computed on Linux matches the
 one built on macOS, so CI targets the same devices as your store builds.
 
+## Register store builds from CI
+
+After a job that makes a store build (Expo SDK 58+), one more step with the same two variables lets
+new installs download their first update as a patch:
+
+```yaml
+      - run: npx flare-ota builds add path/to/app.aab   # or .ipa, .apk
+```
+
+With EAS Build, use the `eas-build-on-success` hook in the [quick start](quick-start.md#new-installs-too).
+
 ## Deploy the server from CI
 
 ```sh
@@ -59,7 +70,7 @@ from `.env.production` as variables:
 
 ```yaml
 - uses: actions/checkout@v4
-  with: { repository: Merlin1337/flare-ota, ref: v0.1.7 }   # the version you run
+  with: { repository: Merlin1337/flare-ota, ref: v0.1.8 }   # the version you run
 - uses: pnpm/action-setup@v4
 - uses: actions/setup-node@v4
   with: { node-version: 24 }

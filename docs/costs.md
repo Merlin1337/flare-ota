@@ -9,6 +9,8 @@ Prices from Cloudflare's pricing pages (checked October 2026). Verify them for y
   6 hours per device. An upsert writes the row and its index entries.
 - **Asset downloads** only when an update is new to the device, and only for files it lacks.
   Each is a Worker request served from the edge cache or R2 (egress is free).
+- **A patch instead of a whole bundle** is read from R2, not the edge cache, and counts as one D1
+  write. Patches are small and are deleted with the bundles they link.
 - **One Analytics Engine data point per check and per asset**, only if you opt in with `FLARE_OTA_ANALYTICS=on`.
 
 ## Workers Free

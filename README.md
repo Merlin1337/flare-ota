@@ -74,7 +74,8 @@ Worker verifies itself, an audit log, and WAF rules.
 | **Rollback** | Back to the previous bundle, or to the JS embedded in the binary. Failed launches are never re-offered. |
 | **Preview links** | Signed, expiring, revocable QR code that pins one device to a release, outside the rollout. |
 | **Adoption metrics** | Served, running and failed per release and platform, against the eligible fleet. |
-| **CLI** | `publish`, `rollout`, `pause`, `rollback`, `promote`, `preview`, `metrics`, `doctor`, all with `--json`. |
+| **Small downloads** | Devices download only what changed since the bundle they run, right from the first update after an install. |
+| **CLI** | `publish`, `rollout`, `pause`, `rollback`, `promote`, `preview`, `builds`, `metrics`, `doctor`, all with `--json`. |
 | **MCP server** | Remote (Streamable HTTP) and local (stdio). Agents see only the tools their token allows. |
 | **Edge-cached assets** | Content-addressed, verified by SHA-256 on upload, immutable cache, daily garbage collection. |
 | **Guided setup** | One rerunnable command: signing key, Access, D1, R2, deploy, first token, WAF, health check. |
@@ -118,6 +119,7 @@ npx flare-ota doctor                     # config, server, token, signature
 npx flare-ota publish --branch production -m "Fix checkout" --rollout 10
 npx flare-ota rollout <groupId> 100      # all devices
 npx flare-ota rollback --branch production   # changed your mind
+npx flare-ota builds add                 # once per store build (SDK 58+): new installs get a patch too
 ```
 
 `publish` checks before it builds anything: app config, token scope, which channel serves the branch,
@@ -176,10 +178,11 @@ Want to see the dashboard without deploying? `pnpm --filter @flare-ota/server de
 
 **Beta.** Validated end to end on an iOS release build (Expo SDK 58) against a real deployment:
 signed publish → update, rollback to the previous bundle, rollback to the embedded bundle, and a
-preview link pinning one device to a paused 1% canary. Not yet exercised on a device: Android and
-`exitPreview()`. Cloudflare's `cf` CLI and its `cloudflare.config.ts` format are in open beta.
+preview link pinning one device to a paused 1% canary. On an Android emulator, a release build ran
+the same path plus patches, a corrupted patch, an update that crashes at launch and `exitPreview()`,
+against the Worker in Cloudflare's local runtime. Cloudflare's `cf` CLI and its `cloudflare.config.ts` format are in open beta.
 
-Planned: patches from the bundle built into the app (first update after an install), OAuth for the remote MCP server.
+Planned: OAuth for the remote MCP server.
 
 ## Credits
 

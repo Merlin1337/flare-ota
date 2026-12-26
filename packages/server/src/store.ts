@@ -1,7 +1,7 @@
 // All D1 access. D1 batches run as one transaction, which is what makes publishing atomic.
 
 import type {
-  AppIdentity, AssetRef, AuditEntry, GroupKind, GroupSummary, Overview, Platform, PublishInput, Scope, TokenSummary, UpdateMetrics, UpdateSummary,
+  AppIdentity, AssetRef, AuditEntry, BuildSummary, GroupKind, GroupSummary, Overview, Platform, PublishInput, Scope, TokenSummary, UpdateMetrics, UpdateSummary,
 } from "@flare-ota/core";
 import type { D1Database, D1PreparedStatement } from "./env.ts";
 import type { Candidate } from "./protocol.ts";
@@ -91,8 +91,10 @@ const SELECT_UPDATE = `SELECT u.*, g.branch_name FROM updates u JOIN update_grou
 export interface PatchBase {
   hash: string;
   size: number;
-  /** Devices of the branch's channels running this bundle, seen in the last 30 days. */
+  /** Devices running this bundle, seen in the last 30 days. */
   devices: number;
+  /** Set for the bundle built into a registered app build. */
+  builtIn?: true;
 }
 
 export class Store {
@@ -175,9 +177,8 @@ export class Store {
   async patchFor(updateId: string, targetHash: string): Promise<{ baseHash: string; size: number } | null> {
     return this.db
       .prepare(
-        `SELECT p.base_hash AS baseHash, p.size FROM updates u
-         JOIN patches p ON p.base_hash = json_extract(u.launch_asset, '$.hash') AND p.target_hash = ?2
-         WHERE u.id = ?1`,
+        `SELECT base_hash AS baseHash, size FROM patches WHERE target_hash = ?2 AND base_hash IN (
+           SELECT json_extract(launch_asset, '$.hash') FROM updates WHERE id = ?1 UNION ALL SELECT launch_hash FROM builds WHERE id = ?1)`,
       )
       .bind(updateId, targetHash)
       .first<{ baseHash: string; size: number }>();
@@ -201,31 +202,121 @@ export class Store {
   }
 
   /**
-   * Bundles a new update on `branch` is worth patching from: what its devices run now (most
-   * devices first), then the branch's newest bundle, which devices not seen yet will run.
-   * Leaves out `targetHash` itself and bases that already have a patch to it.
+   * Bundles a new update on `branch` is worth patching from: up to 3 that the branch's devices run
+   * (most devices first, then its newest bundle, which devices not seen yet will run), then up to
+   * 2 from the other branches a channel serves, so a group promoted there later has its patches,
+   * then up to 3 bundles built into registered app builds, for the first update after an install:
+   * the newest build, which new installs run, then those most devices still run. Leaves out `targetHash` itself and bases that already have a patch to it.
    */
-  async patchBases(branch: string, platform: Platform, runtimeVersion: string, targetHash: string, limit = 3): Promise<PatchBase[]> {
+  async patchBases(branch: string, platform: Platform, runtimeVersion: string, targetHash: string): Promise<PatchBase[]> {
     const { results } = await this.db
       .prepare(
-        `SELECT json_extract(u.launch_asset, '$.hash') AS hash, a.size AS size, MAX(g.branch_name = ?1) AS onBranch, MAX(u.created_at) AS newest,
-           SUM((SELECT COUNT(*) FROM devices d JOIN channels c ON c.name = d.channel AND c.branch_name = ?1
-                WHERE d.current_update_id = u.id AND d.last_seen_at >= ?4)) AS devices
+        `SELECT json_extract(u.launch_asset, '$.hash') AS hash, a.size AS size, g.branch_name AS branch,
+           EXISTS (SELECT 1 FROM channels c WHERE c.branch_name = g.branch_name) AS reachable,
+           (SELECT COUNT(*) FROM devices d WHERE d.current_update_id = u.id AND d.last_seen_at >= ?4) AS devices,
+           (SELECT COUNT(*) FROM devices d JOIN channels c ON c.name = d.channel AND c.branch_name = ?1
+              WHERE d.current_update_id = u.id AND d.last_seen_at >= ?4) AS own
          FROM updates u JOIN update_groups g ON g.id = u.group_id JOIN assets a ON a.hash = json_extract(u.launch_asset, '$.hash')
          WHERE u.platform = ?2 AND u.runtime_version = ?3 AND u.launch_asset IS NOT NULL AND u.pruned_at IS NULL AND g.published_at IS NOT NULL
-         GROUP BY hash ORDER BY newest DESC LIMIT 200`,
+         ORDER BY u.created_at DESC, u.rowid DESC LIMIT 200`,
       )
       .bind(branch, platform, runtimeVersion, ago(30 * DAY))
-      .all<{ hash: string; size: number; onBranch: number; newest: string; devices: number }>();
-    const done = await this.db.prepare("SELECT base_hash FROM patches WHERE target_hash = ?").bind(targetHash).all<{ base_hash: string }>();
+      .all<{ hash: string; size: number; branch: string; reachable: number; devices: number; own: number }>();
+    const [done, builds] = await Promise.all([
+      this.db.prepare("SELECT base_hash FROM patches WHERE target_hash = ?").bind(targetHash).all<{ base_hash: string }>(),
+      this.db
+        .prepare(
+          `SELECT b.launch_hash AS hash, a.size AS size,
+             (SELECT COUNT(*) FROM devices d WHERE d.current_update_id = b.id AND d.last_seen_at >= ?3) AS devices
+           FROM builds b JOIN assets a ON a.hash = b.launch_hash WHERE b.platform = ?1 AND b.runtime_version = ?2 ORDER BY b.created_at DESC, b.rowid DESC LIMIT 50`,
+        )
+        .bind(platform, runtimeVersion, ago(30 * DAY))
+        .all<PatchBase>(),
+    ]);
     const skip = new Set([targetHash, ...done.results.map((row) => row.base_hash)]);
-    const latest = results.find((row) => row.onBranch)?.hash;
-    return results
-      .filter((row) => row.devices > 0 || row.hash === latest)
-      .sort((a, b) => b.devices - a.devices || Number(b.hash === latest) - Number(a.hash === latest))
-      .filter((row) => !skip.has(row.hash))
-      .slice(0, limit)
-      .map(({ hash, size, devices }) => ({ hash, size, devices }));
+
+    // One bundle can be several updates: published on staging, then promoted to production.
+    const bundles = new Map<string, PatchBase & { own: number; latestHere: boolean; latestElsewhere: boolean }>();
+    const seen = new Set<string>();
+    for (const row of results) {
+      const latest = !seen.has(row.branch);
+      seen.add(row.branch);
+      const bundle = bundles.get(row.hash) ?? { hash: row.hash, size: row.size, devices: 0, own: 0, latestHere: false, latestElsewhere: false };
+      bundle.devices += row.devices;
+      bundle.own += row.own;
+      if (latest && row.branch === branch) bundle.latestHere = true;
+      else if (latest && row.reachable) bundle.latestElsewhere = true;
+      bundles.set(row.hash, bundle);
+    }
+    const all = [...bundles.values()];
+    const here = all.filter((b) => b.own > 0 || b.latestHere).sort((a, b) => b.own - a.own || Number(b.latestHere) - Number(a.latestHere));
+    const elsewhere = all.filter((b) => !here.includes(b) && (b.devices > 0 || b.latestElsewhere)).sort((a, b) => b.devices - a.devices);
+    const missing = (list: typeof all, limit: number) => list.filter((b) => !skip.has(b.hash)).slice(0, limit);
+    const published = [...missing(here, 3), ...missing(elsewhere, 2)].map(({ hash, size, devices }) => ({ hash, size, devices }));
+    // Two builds of the same code carry the same bundle.
+    const embedded = new Map<string, PatchBase>();
+    for (const { hash, size, devices } of builds.results) {
+      if (skip.has(hash) || published.some((base) => base.hash === hash)) continue;
+      embedded.set(hash, { hash, size, devices: devices + (embedded.get(hash)?.devices ?? 0), builtIn: true });
+    }
+    const [newest, ...older] = embedded.values();
+    return [...published, ...(newest ? [newest, ...older.filter((b) => b.devices > 0).sort((a, b) => b.devices - a.devices).slice(0, 2)] : [])];
+  }
+
+  // ---- app builds ----
+
+  async recordBuild(build: { id: string; platform: Platform; runtimeVersion: string; launchHash: string; appVersion: string | null }): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO builds (id, platform, runtime_version, launch_hash, app_version, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET platform = excluded.platform, runtime_version = excluded.runtime_version, launch_hash = excluded.launch_hash, app_version = excluded.app_version`,
+      )
+      .bind(build.id, build.platform, build.runtimeVersion, build.launchHash, build.appVersion, now())
+      .run();
+  }
+
+  async listBuilds(): Promise<BuildSummary[]> {
+    const { results } = await this.db
+      .prepare(
+        `SELECT id, platform, runtime_version AS runtimeVersion, app_version AS appVersion, created_at AS createdAt,
+           (SELECT COUNT(*) FROM devices d WHERE d.current_update_id = b.id AND d.last_seen_at >= ?) AS devices
+         FROM builds b ORDER BY created_at DESC, rowid DESC LIMIT 100`,
+      )
+      .bind(ago(30 * DAY))
+      .all<BuildSummary>();
+    return results;
+  }
+
+  /** Devices running code built into a build this server does not know: they get whole bundles. */
+  async unknownBuildDevices(platform: Platform, runtimeVersion: string): Promise<number> {
+    const row = await this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM devices WHERE platform = ? AND runtime_version = ? AND last_seen_at >= ?
+           AND current_update_id = embedded_update_id AND current_update_id NOT IN (SELECT id FROM builds)`,
+      )
+      .bind(platform, runtimeVersion, ago(30 * DAY))
+      .first<{ n: number }>();
+    return row?.n ?? 0;
+  }
+
+  /** Bundles devices on this runtime are offered now, on any branch a channel serves, without a patch from `baseHash`. */
+  async liveBundles(platform: Platform, runtimeVersion: string, baseHash: string): Promise<string[]> {
+    const { results } = await this.db
+      .prepare("SELECT DISTINCT branch_name AS branch FROM channels ORDER BY (branch_name = 'production') DESC, branch_name LIMIT 5")
+      .all<{ branch: string }>();
+    const live = new Set<string>();
+    for (const { branch } of results) {
+      for (const update of await this.candidates(branch, platform, runtimeVersion)) {
+        if (update.paused) continue;
+        if (update.launchAsset) live.add(update.launchAsset.hash);
+        // Below 100%, the other devices get the next older one.
+        if (update.rolloutPercent === 100) break;
+      }
+    }
+    const done = await this.db.prepare("SELECT target_hash FROM patches WHERE base_hash = ?").bind(baseHash).all<{ target_hash: string }>();
+    for (const { target_hash } of done.results) live.delete(target_hash);
+    live.delete(baseHash);
+    return [...live].slice(0, 5);
   }
 
   /** Removes the patches from or to these bundles and returns them, so their files can go. */
@@ -322,6 +413,18 @@ export class Store {
     if (!group) return null;
     const { results } = await this.db.prepare(`${SELECT_UPDATE} WHERE u.group_id = ? ORDER BY u.platform`).bind(groupId).all<UpdateRow>();
     return toGroup(group, results);
+  }
+
+  /** Messages of published groups by id, in one round trip: Workers Free allows 50 D1 queries per request. */
+  async groupMessages(ids: string[]): Promise<Map<string, string>> {
+    const statements: D1PreparedStatement[] = [];
+    for (let i = 0; i < ids.length; i += 90) {
+      const chunk = ids.slice(i, i + 90);
+      statements.push(this.db.prepare(`SELECT id, message FROM update_groups WHERE published_at IS NOT NULL AND id IN (${chunk.map(() => "?").join(",")})`).bind(...chunk));
+    }
+    if (statements.length === 0) return new Map();
+    const rows = (await this.db.batch(statements)).flatMap((result) => result.results as { id: string; message: string }[]);
+    return new Map(rows.map((row) => [row.id, row.message || row.id.slice(0, 8)]));
   }
 
   /** Full updates of a published group, for promote and preview. */
@@ -619,8 +722,8 @@ export class Store {
     await this.db.prepare("INSERT INTO audit_log (at, actor, action, target, details) VALUES (?, ?, ?, ?, ?)").bind(now(), actor, action, target, details ? JSON.stringify(details) : null).run();
   }
 
-  async auditLog(limit: number): Promise<AuditEntry[]> {
-    const { results } = await this.db.prepare("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?").bind(limit).all<{ id: number; at: string; actor: string; action: string; target: string | null; details: string | null }>();
+  async auditLog(limit: number, options: { except?: string } = {}): Promise<AuditEntry[]> {
+    const { results } = await this.db.prepare("SELECT * FROM audit_log WHERE action <> ? ORDER BY id DESC LIMIT ?").bind(options.except ?? "", limit).all<{ id: number; at: string; actor: string; action: string; target: string | null; details: string | null }>();
     return results.map((r) => ({ ...r, details: r.details ? (JSON.parse(r.details) as Record<string, unknown>) : null }));
   }
 
@@ -655,6 +758,11 @@ export class Store {
       .prepare(`UPDATE updates SET pruned_at = ?3 WHERE pruned_at IS NULL AND id NOT IN (SELECT id FROM (${keptSql}))`)
       .bind(thirty, ninety, now())
       .run();
+    // A build nobody has installed or opened for 90 days no longer needs its patches.
+    await this.db
+      .prepare("DELETE FROM builds WHERE created_at < ?1 AND id NOT IN (SELECT embedded_update_id FROM devices WHERE last_seen_at >= ?1 AND embedded_update_id IS NOT NULL)")
+      .bind(ninety)
+      .run();
     const { results } = await this.db
       .prepare(
         `WITH kept AS (${keptSql}),
@@ -662,6 +770,7 @@ export class Store {
            SELECT json_extract(launch_asset, '$.hash') AS hash FROM kept WHERE launch_asset IS NOT NULL
            UNION SELECT json_extract(j.value, '$.hash') FROM kept, json_each(kept.assets) AS j
            UNION SELECT app_icon FROM update_groups WHERE app_icon IS NOT NULL AND published_at IS NOT NULL
+           UNION SELECT launch_hash FROM builds
          )
          SELECT hash FROM assets WHERE touched_at < ?3 AND hash NOT IN (SELECT hash FROM refs WHERE hash IS NOT NULL) LIMIT ?4`,
       )

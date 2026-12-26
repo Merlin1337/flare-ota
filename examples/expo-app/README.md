@@ -13,6 +13,8 @@ npm run ios:release               # updates only run in release builds
 
 Then:
 
+0. Optional: `npx flare-ota builds add <path to the .app>` registers the build, so the first update is
+   a patch. Without a path it finds an `.ipa`, `.xcarchive`, `.apk` or `.aab` in the project.
 1. Change `RELEASE_NOTE` in `App.tsx` and run `npx flare-ota publish --branch production -m "v2"`.
    Close and reopen the app twice (download, then apply): the new text shows.
 2. `npx flare-ota publish --branch production -m "v3" --rollout 50`, then

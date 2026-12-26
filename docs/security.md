@@ -33,8 +33,11 @@
 - Actions are attributed to the verified Access email, not to a header a client could forge.
 - Strict CSP, no JavaScript, same-origin check on every form post.
 
-**Audit log**: every publish, rollout, pause, rollback, promote, channel change, preview link and
-token change, with its actor.
+**Audit log**: every publish, rollout, pause, rollback, promote, channel change, preview link, token
+change, download patch and registered app build, with its actor.
+
+**Patches**: a patch only changes how many bytes travel. The device rebuilds the bundle, checks it
+against the hash in the signed manifest, and downloads the whole bundle if anything differs.
 
 **Inputs**
 - Publish payloads are validated field by field; assets must already be uploaded.

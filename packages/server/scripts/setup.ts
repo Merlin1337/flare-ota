@@ -217,7 +217,14 @@ if (await tokenWorks(keychainRead(tokenService))) {
 } else {
   foreground("bootstrap-token.ts", ["--name", me]);
 }
-if (waf) await task("WAF", (update) => script("waf.ts", update), () => `rules applied ${c.dim(`on ${zone.name}`)}`);
+if (waf) {
+  // The server is live by now and checks everything itself: a full zone must not stop the setup.
+  await task("WAF", (update) => script("waf.ts", update), () => `rule applied ${c.dim(`on ${zone.name}`)}`).catch(async () => {
+    warn("The server works without its WAF rule. The Free plan allows 5 custom rules per domain: free one, then run pnpm server:waf.");
+    process.env.FLARE_OTA_WAF = "off";
+    await upsertEnvFile(envFile, { FLARE_OTA_WAF: "off" });
+  });
+}
 else note("WAF skipped: pnpm server:waf later");
 rl?.close();
 

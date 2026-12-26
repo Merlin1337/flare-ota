@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { isPlatform, PLATFORMS, type GroupSummary, type Overview, type Platform, type UpdateMetrics } from "@flare-ota/core";
+import { isPlatform, PLATFORMS, type BuildSummary, type GroupSummary, type Overview, type Platform, type UpdateMetrics } from "@flare-ota/core";
 import { Client, resolveClientOptions } from "./api.ts";
+import { addBuild, findBuilds, type AddedBuild } from "./builds.ts";
 import { doctor } from "./doctor.ts";
 import { init } from "./init.ts";
 import { serveMcp } from "./mcp.ts";
@@ -26,6 +27,7 @@ App setup
 
 Releases
   publish --branch <b> --message <m> [--platform ios|android] [--rollout <1-100>] [--profile <eas profile>] [--skip-checks] [--allow-local] [--no-patches]
+  builds [add [<.ipa|.apk|.aab|link>] [--platform p]]             Register an app build, so new installs get a patch too
   groups [--branch <b>] [--limit n]                               List published update groups
   rollout <groupId> <percent>                                     Raise a rollout (it only goes up)
   pause <groupId> | resume <groupId>                              Stop / resume offering a group
@@ -69,6 +71,7 @@ const { values: flags, positionals } = parseArgs({
     "allow-local": { type: "boolean" },
     "no-patches": { type: "boolean" },
     profile: { type: "string" },
+    "runtime-version": { type: "string" },
     stage: { type: "string" },
     app: { type: "string" },
     dir: { type: "string" },
@@ -192,6 +195,29 @@ async function main() {
         ...(json ? {} : { reporter: ui }),
       });
       out(result, () => published(result, (performance.now() - started) / 1000));
+      return;
+    }
+    case "builds": {
+      if (args[0] === "add") {
+        const found = args[1] ? [args[1]] : (await findBuilds(projectDir)).filter((path) => !flags.platform || (/\.(ipa|xcarchive)$/.test(path) ? "ios" : "android") === platforms()[0]);
+        if (found.length === 0) throw new Error("No build found in this project. Pass its path (.ipa, .apk, .aab) or the link EAS gives for it.");
+        const added: AddedBuild[] = [];
+        for (const source of found) {
+          added.push(
+            await addBuild(client(), {
+              source,
+              ...(flags["runtime-version"] ? { runtimeVersion: flags["runtime-version"] } : {}),
+              force: Boolean(flags.force),
+              ...(json ? {} : { reporter: terminal() }),
+            }),
+          );
+        }
+        out(added, () => added.map((b) => `${b.platform} ${b.appVersion ?? b.id}: devices that install it download their first update as a patch.`).join("\n"));
+        return;
+      }
+      if (args[0]) throw new Error("Use `flare-ota builds` or `flare-ota builds add <build>`.");
+      const builds = await client().get<BuildSummary[]>("/api/v1/builds");
+      out(builds, () => builds.map((b) => `${b.id}  ${b.platform.padEnd(8)} ${(b.appVersion ?? "?").padEnd(10)} runtime ${short(b.runtimeVersion)}  ${b.devices} still on its built-in code  ${b.createdAt.slice(0, 10)}`).join("\n") || "No app build registered yet: `flare-ota builds add <build>`.");
       return;
     }
     case "groups": {

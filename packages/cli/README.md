@@ -5,12 +5,19 @@ updates for Expo on Cloudflare.
 
 ```sh
 npm i flare-ota
+npx flare-ota setup                   # deploys your server and connects the Expo app you run it in
 export FLARE_OTA_URL=https://ota.example.com FLARE_OTA_TOKEN=fota_…
-npx flare-ota init --channel production
 npx flare-ota doctor
-npx flare-ota publish --branch production --message "Fix checkout" [--rollout 10] [--skip-checks] [--json]
+npx flare-ota publish --branch production --message "Fix checkout" [--rollout 10] [--json]
+npx flare-ota builds add              # after a store build: new installs download only the difference too
+npx flare-ota rollback --branch production
 npx flare-ota --help
 ```
+
+Devices download only what changed since the bundle they run, checked against the signed manifest.
+
+For AI agents, `npx flare-ota mcp` is a local MCP server that can also publish (`publish_update`) and
+register app builds (`add_build`); your server has a remote one at `/mcp`.
 
 Preview links in the app:
 

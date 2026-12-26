@@ -288,7 +288,7 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
       const made = await r.step(
         "Patches",
         async (step) => {
-          const all = { patches: [] as PatchReport[], skipped: [] as string[] };
+          const all = { patches: [] as PatchReport[], skipped: [] as string[], unknownBuilds: [] as string[] };
           for (const platform of options.platforms) {
             step.update(`${platform}: comparing with the bundles devices run`);
             const update = updates[platform]!;
@@ -296,19 +296,25 @@ export async function publishUpdate(client: Client, options: PublishOptions): Pr
             const one = await uploadPatches(client, { branch: options.branch, platform, runtimeVersion: update.runtimeVersion, hash: update.launchAsset.hash, bytes }, tools.diff).catch((error: Error) => ({
               patches: [],
               skipped: [`${platform} patches skipped: ${error.message}`],
+              unknownBuildDevices: 0,
             }));
             all.patches.push(...one.patches);
             all.skipped.push(...one.skipped);
+            // Older SDKs cannot patch the code built into the app: nothing to suggest there.
+            if (one.unknownBuildDevices > 0 && Number.parseInt(config.sdkVersion, 10) >= 58) all.unknownBuilds.push(`${one.unknownBuildDevices} ${platform}`);
           }
           return all;
         },
         ({ patches }) =>
           patches.length === 0
             ? c.dim("none: devices download the whole bundle")
-            : patches.map((p) => `${p.platform} ${bytes(p.size)} ${c.dim(`instead of ${bytes(p.bundleSize)} · ${p.devices} ${p.devices === 1 ? "device" : "devices"}`)}`).join(c.dim(" · ")),
+            : patches.map((p) => `${p.platform} ${bytes(p.size)} ${c.dim(`instead of ${bytes(p.bundleSize)} · ${p.builtIn ? "new installs, " : ""}${p.devices} ${p.devices === 1 ? "device" : "devices"}`)}`).join(c.dim(" · ")),
       );
       patches = made.patches;
       for (const reason of made.skipped) r.warn(reason);
+      if (made.unknownBuilds.length) {
+        r.line(`    ${c.dim(`${made.unknownBuilds.join(" and ")} devices still run the code built into the app and download the whole bundle: \`npx flare-ota builds add <build>\` gives them a patch.`)}`);
+      }
     }
 
     const group = await r.step(

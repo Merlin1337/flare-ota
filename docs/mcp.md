@@ -18,8 +18,9 @@ claude mcp add --transport http flare-ota https://ota.example.com/mcp \
 
 ## Local (stdio)
 
-`flare-ota mcp` forwards every tool to the server and adds `publish_update`, which exports and
-publishes the app from a local directory (the remote server never reads files):
+`flare-ota mcp` forwards every tool to the server and adds the two that need files on your machine
+(the remote server never reads any): `publish_update`, which exports and publishes the app from a
+local directory, and `add_build`, which registers a store build. Both need a **publish** token:
 
 ```json
 {
@@ -50,5 +51,6 @@ publishes the app from a local directory (the remote server never reads files):
 | `set_channel` | admin | Point a channel at a branch |
 | `create_preview_link` | admin | Signed deep link for one device |
 | `publish_update` | publish | stdio only: export and publish from a local project (`profile` reuses an eas.json profile's env) |
+| `add_build` | publish | stdio only: register an app build (SDK 58+), so the first update after an install is a patch |
 
 Every action is recorded in the audit log with the token's name.

@@ -159,6 +159,9 @@ token) to its environment, and this hook to the app's `package.json`:
 "scripts": { "eas-build-on-success": "npx flare-ota builds add || true" }
 ```
 
+Add it before a store build, not after: `package.json` scripts and `.gitignore` are part of the
+fingerprint, so changing them later stops updates from reaching the builds already out.
+
 ## 4. Roll out, roll back
 
 ```sh
